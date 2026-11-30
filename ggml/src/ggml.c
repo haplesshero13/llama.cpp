@@ -7474,6 +7474,7 @@ struct ggml_tensor * ggml_hc_mix(
     // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS; a numeric arm, DIAGNOSTIC.md section 59)
     const bool hc_bf16 = w_down->type == GGML_TYPE_BF16;
     GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || hc_bf16);
+    GGML_ASSERT(w_up->type     == w_down->type || (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
     GGML_ASSERT(w_inject == NULL || (hc_bf16 ? w_inject->type == GGML_TYPE_BF16 :
                                      (w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0)));
     GGML_ASSERT(hc > 0);
