@@ -2483,6 +2483,25 @@ extern "C" {
     // a token's own sequence is a per-SEQUENCE property and one row per stream cannot express it.
     // `q_vis_col` is [n_tps, n_stream] I32 and names the token's column; NULL = a one-sequence batch
     // (column 0, the pre-#445 form, byte-identical).
+    GGML_API void ggml_flash_attn_qsa_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_vis_col);
+
+    // wip/kv-residency (TODO #118) B-A step 2: resolve a QSA selection through a page table.
+    //
+    // The attention KV lives in two places: `mirror_k`/`mirror_v` are the AUTHORITATIVE,
+    // cell-indexed copies (pinned host memory, one full cache each), and `pool_k`/`pool_v` are a
+    // compact device pool of `n_pages` pages of `page_cells` cells each.  `tbl[block]` is the page
+    // table (the slot holding that block, or -1) and `inv[slot]` its inverse (-1 when the slot is
+    // free).  For every selected cell id in `ids` this op
+    //   * writes its POOL position into dst (the K/V position list the reader uses),
+    //   * claims a slot for a block that is not resident (evicting the slot's previous block),
+    //   * and copies the claimed page (and every page a cell in `wids` was just written to) from
+    //     the mirror into the pool.
+    // The writers write the mirror only, so no invalidation is ever needed: a page that receives a
+    // write is re-filled from the mirror here, and a miss is filled from the mirror before the
+    // attention reads it.  `ctr` is a 4-int device counter (claim cursor, miss count, fills, ids).
+    // `wids` is the I64 cell list the batch just wrote (NULL = no dirty pages).
     GGML_API struct ggml_tensor * ggml_kv_pool(
             struct ggml_context * ctx,
             struct ggml_tensor  * ids,
@@ -2542,6 +2561,30 @@ extern "C" {
             int                   k);
 
     // issue #445: the per-token column into `cell_pos` (see ggml_flash_attn_qsa_set_vis_col).
+    GGML_API void ggml_indexer_top_k_set_vis_col(
+            struct ggml_tensor * a,
+            struct ggml_tensor * q_col);
+
+    // Fused indexer block-pool + rms-norm (qwen4exp QSA): replaces the per-op chain
+    // get_rows(blk_cells) -> r-slice sum -> scale(1/r) -> rms_norm for the per-token
+    // decode indexer path.  src0 = raw indexer cache [idx_dim, n_kv, n_stream],
+    // src1 = blk_cells [r*n_blocks, n_stream], src2 = rms-norm weights [idx_dim];
+    // dst = [idx_dim, n_blocks*n_stream, 1], byte-identical to the per-op chain.
+
+
+    // Fused indexer block pool -> norm -> rope -> score (qwen4exp QSA decode): ONE op
+    // replaces the per-token chain get_rows -> pool -> scale -> rms_norm -> rope_multi
+    // -> score mul_mat -> relu -> head-sum -> bias add.  src0 = raw indexer cache view
+    // [idx_dim, n_kv, n_stream], src1 = blk_cells [r*n_blocks, n_stream],
+    // src2 = blk_pos [4*n_blocks*n_stream], src3 = rotated/normed indexer query
+    // [idx_dim, n_idx_h*n_tps, n_stream], src4 = norm weights [idx_dim],
+    // src5 = per-block bias [n_blocks, n_tps, n_stream] or NULL (the derived-bias verify
+    // band adds it in the top-k instead); n_tps = query tokens per stream (1..8, the
+    // decode/verify band); the remaining args replicate the ggml rope call's parameters.
+    // dst = [n_blocks, n_tps, n_stream], byte-identical to the per-op chain's score.
+    // The cache key types the fused indexer ops accept: F32/BF16/F16 natively and Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL
+    // through ggml's own dequantizers (the same values the per-op chain's get_rows produces).  One predicate for the
+    // constructors, the CUDA kernels' _supported checks and the memory layer's derived-cache pool.
     GGML_API bool ggml_indexer_key_type_supported(enum ggml_type type);
 
     GGML_API struct ggml_tensor * ggml_indexer_score(
@@ -2552,6 +2595,7 @@ extern "C" {
             struct ggml_tensor  * q,
             struct ggml_tensor  * w,
             struct ggml_tensor  * bias,
+            int                   n_tps,
             int                   r,
             float                 eps,
             int                   n_dims,
@@ -2746,6 +2790,7 @@ extern "C" {
     // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
     // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
     // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
@@ -2753,12 +2798,18 @@ extern "C" {
             struct ggml_tensor  * g,
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
+            int64_t               K);
+
+    // the same op in upstream's REPLAY form: first runs the pending tokens of the previous ubatch, so
+    // that a rollback only drops pending tokens instead of restoring a snapshot.
+    // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none):
     //   pend_k  : [S_k, H_k, n_pend, n_seqs]
     //   pend_v  : [S_v, H_v, n_pend, n_seqs]
     //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
     //   n_rep   : I32 [n_seqs], number of pending tokens to replay (<= n_pend)
     // the state output is the state after the replay if keep is true, else the final state.
-    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op when it is set
+    // op param 1 is n_pend (0 without replay): backends that do not implement the replay reject the op
+    // when it is set.  A replay op is always K == 1 and never writes snapshots.
     GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2772,7 +2823,6 @@ extern "C" {
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
             bool                  keep);
-
 
     // DSA lightning indexer
     //
@@ -2860,6 +2910,25 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+    // hc_mix: fused hyper-connection mixer (qwen4exp / Flash-Next decode).
+    // x [n_embd, hc, n_tokens] F32 (the raw hc residual) -> dst [n_embd + hc,
+    // n_tokens] whose head is mixed [n_embd, n_tokens] and whose tail is the
+    // inject scatter [hc, n_tokens] (the model views both out of the one
+    // tensor; the combine consumes the inject view). The op runs the grouped
+    // RMSNorm over each stream (eps in op_params), the gamma scale (w_norm),
+    // the two Q8_0 LoRA products with silu/sigmoid gating, the stream
+    // collapse, and the F32 inject product:
+    //   xn     = rms(x) * w_norm
+    //   lo     = silu(w_down^T xn / hc)
+    //   gate   = sigmoid(w_up^T lo)
+    //   mixed  = (1/hc) * sum_c xn * gate
+    //   inject = w_inject^T xn / hc (w_inject may be null: no tail, no inject)
+    // Bit-exactness: the CUDA kernels mirror the unfused ops (rms_norm_f32,
+    // the gamma MUL rounding, the mmvq Q8_0 accumulation at M = 1, and the
+    // mmvf float2-pair FMA accumulation for the F32 inject), so mixed and
+    // inject are byte-identical to the unfused chain outputs.  The 1/hc on
+    // `inject` is build_hc_mix's SCALE: the tail is the *scatter logit* the
+    // combine consumes, not the raw dot product.
     GGML_API struct ggml_tensor * ggml_hc_mix(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
