@@ -3186,6 +3186,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
     /* .gtt_store_arena           = */ nullptr,
     /* .gtt_store_free_bytes      = */ nullptr,
     /* .gtt_store_arena_min       = */ nullptr,
+/* .event_elapsed_time             = */ nullptr,
 };
 
 // backend reg interface
