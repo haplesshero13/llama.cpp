@@ -2062,6 +2062,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
+    bool upcast_bf16_1d = false;
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
@@ -2075,7 +2076,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    if (t_meta.type == GGML_TYPE_BF16 && ggml_n_dims(&t_meta) == 1) {
+        static const bool enable_upcast = [] {
+            const char * e = getenv("LLAMA_UPCAST_BF16_1D");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (enable_upcast) {
+            t_meta.type = GGML_TYPE_F32;
+            t_meta.nb[0] = sizeof(float);
+            t_meta.nb[1] = t_meta.ne[0] * t_meta.nb[0];
+            t_meta.nb[2] = t_meta.ne[1] * t_meta.nb[1];
+            t_meta.nb[3] = t_meta.ne[2] * t_meta.nb[2];
+            upcast_bf16_1d = true;
+        }
+    }
+
+    if (!upcast_bf16_1d) {
+        GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    }
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
@@ -2513,6 +2531,26 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (weight->tensor->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_F32) {
+            const int64_t nelem = ggml_nelements(cur);
+            std::vector<ggml_bf16_t> raw_bf16(nelem);
+            if (use_mmap) {
+                const auto & mapping = mappings.at(weight->idx);
+                memcpy(raw_bf16.data(), (const uint8_t *) mapping->addr() + weight->offs, nelem * sizeof(ggml_bf16_t));
+            } else {
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(raw_bf16.data(), nelem * sizeof(ggml_bf16_t));
+            }
+            std::vector<float> tmp_f32(nelem);
+            for (int64_t k = 0; k < nelem; ++k) {
+                tmp_f32[k] = ggml_bf16_to_fp32(raw_bf16[k]);
+            }
+            ggml_backend_tensor_set(cur, tmp_f32.data(), 0, n_size);
+            size_done += n_size;
+            continue;
+        }
 
         // wip/apu-expert-gtt P2: a resident expert table the GTT store holds is filled STRAIGHT from the GGUF
         // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
