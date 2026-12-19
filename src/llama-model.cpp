@@ -2247,7 +2247,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         post_arch_tensors(ml);
     }
 
-    ml.done_getting_tensors();
+    ml.done_getting_tensors(hparams.n_layer_nextn > 0);
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);

@@ -88,8 +88,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
-    const bool draft = n_layer_nextn > 0;
-    if (draft && !ml.load_mtp) {
+    const bool draft = ml.load_mtp;
+    if (n_layer_nextn > 0 && !ml.load_mtp && ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_NORM, "weight").str().c_str()) == nullptr) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
     if (!draft) {
@@ -97,7 +97,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
     }
 
-    for (int i = draft ? n_layer : 0; i < n_layer_all; ++i) {
+    const int i_end = draft ? n_layer_all : n_layer;
+    for (int i = draft ? n_layer : 0; i < i_end; ++i) {
         auto & l = layers[i];
 
         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
@@ -190,7 +191,8 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
 llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
-    if (draft != (hparams.n_layer_nextn > 0)) {
+    if (draft ? (hparams.n_layer_nextn == 0 || model.layers[hparams.n_layer()].attn_norm == nullptr)
+              : (model.output_norm == nullptr)) {
         throw std::runtime_error("NemoChonk requires a separate --mtp draft GGUF");
     }
     auto * inp = build_inp_mem_hybrid();
