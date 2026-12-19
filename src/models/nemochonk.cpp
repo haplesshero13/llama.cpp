@@ -88,8 +88,9 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
-    const bool draft = ml.load_mtp;
-    if (n_layer_nextn > 0 && !ml.load_mtp && ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_NORM, "weight").str().c_str()) == nullptr) {
+    const bool has_output_norm = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_NORM, "weight").str().c_str()) != nullptr;
+    const bool draft = n_layer_nextn > 0 && !has_output_norm;
+    if (draft && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
     if (!draft) {
