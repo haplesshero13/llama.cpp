@@ -108,6 +108,14 @@ public:
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
 
+    // One-shot, exclusive bulk prefill graph. The scheduler owns no staged weights.
+    bool begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible);
+    ggml_tensor * prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const;
+    bool prepare_prefill(ggml_cgraph * graph);
+    bool prestage_layer(size_t ordinal);
+    bool stage_layer(size_t ordinal);
+    bool end_prefill();
+
     // the largest ubatch that copies no host experts to a device, 0 if none
     uint32_t borrow_n_tokens() const;
 

@@ -9,6 +9,7 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
@@ -1598,6 +1599,8 @@ struct ggml_backend_sched_split_input {
 
 struct ggml_backend_sched_split {
     int backend_id;
+    int prefill_begin;
+    int prefill_end;
     int i_start;
     int i_end;
     struct ggml_backend_sched_split_input * inputs;
@@ -1683,6 +1686,10 @@ struct ggml_backend_sched {
     int graph_inputs_capacity;
 
     struct ggml_context * ctx;
+
+    ggml_prefill_tag prefill_tag;
+    ggml_prefill_fence prefill_fence;
+    void * prefill_user;
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
@@ -2476,6 +2483,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 break;
             }
         }
+        split->prefill_begin = split->prefill_end = 0;
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
@@ -2483,6 +2491,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
         // `need_new_split` suppression below.
         int cur_moe_layer = -1;
+        bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -2496,7 +2505,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             // check if we should start a new split based on the sources of the current node
             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
-            bool need_new_split = false;
+            // Keep prefill event boundaries outside backend execution (including graph replay).
+            const int tag = sched->prefill_tag ? sched->prefill_tag(node, sched->prefill_user) : 0;
+            const bool tag_beg = tag > 0;
+            const bool tag_end = tag < 0 || (tag > 0 && (tag & 3) == 3);
+            bool need_new_split = split_has_nodes && (tag_beg || split->prefill_end != 0);
             // `split->n_inputs > 0`, NOT upstream's `split_has_nodes`: the host-expert staging below is
             // only valid for a split that already has an input copy to reuse (see the issue-#129 note
             // further down), and upstream's broader test starts a new split one node earlier, which
@@ -2605,11 +2618,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
                 split = &sched->splits[i_split];
                 split->backend_id = node_backend_id;
+                split->prefill_begin = split->prefill_end = 0;
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
                 cur_moe_layer = next_moe_layer;   // -1 unless this split starts at a routed op
             }
+            if (tag_beg) {
+                split->prefill_begin = tag;
+            }
+            if (tag_end) {
+                split->prefill_end = tag > 0 ? -tag : tag;
+            }
+            split_has_nodes = true;
 
             // find inputs that are not on the same backend
             for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -4862,6 +4883,11 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
             }
         }
 
+        if (split->prefill_begin && (!sched->prefill_fence ||
+                !sched->prefill_fence(split_backend, split->prefill_begin, sched->prefill_user))) {
+            return GGML_STATUS_FAILED;
+        }
+
         // The pipeline's repointed inputs keep the ring address only until this split's compute is enqueued
         // (`sched_pipe_unrepoint` documents why that is enough); `pipe_cur` is the buffer this split consumes.
         if (!sched->callback_eval) {
@@ -4910,6 +4936,11 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
             if (sched->pipe_on) {
                 sched_pipe_unrepoint(sched, sched->pipe_cur);
             }
+        }
+
+        if (split->prefill_end && (!sched->prefill_fence ||
+                !sched->prefill_fence(split_backend, split->prefill_end, sched->prefill_user))) {
+            return GGML_STATUS_FAILED;
         }
 #ifdef _WIN32
         // Windows / hybrid-CPU: pause CPU workers immediately on a CPU -> non-CPU (GPU) split
@@ -5436,6 +5467,20 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     ggml_backend_sched_split_graph(sched, graph);
 
+    if (sched->prefill_tag) {
+        // Measure with a disposable allocator. Measuring with the live one can
+        // free existing scratch, including the borrowed decode banks.
+        size_t sizes[GGML_SCHED_MAX_BACKENDS] = {};
+        ggml_gallocr_t probe = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+        ggml_gallocr_reserve_n_size(probe, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+        ggml_gallocr_free(probe);
+        for (int i = 0; i < sched->n_backends; ++i) {
+            if (!ggml_backend_buft_is_host(sched->bufts[i]) && sizes[i] > ggml_gallocr_get_buffer_size(sched->galloc, i)) {
+                return false;
+            }
+        }
+    }
+
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
@@ -5836,6 +5881,14 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+void ggml_backend_sched_set_prefill(ggml_backend_sched_t sched,
+        ggml_prefill_tag tag, ggml_prefill_fence fence, void * user) {
+    GGML_ASSERT(sched);
+    sched->prefill_tag = tag;
+    sched->prefill_fence = fence;
+    sched->prefill_user = user;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

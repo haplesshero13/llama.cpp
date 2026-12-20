@@ -1949,7 +1949,12 @@ void llama_context::sched_reserve() {
     // only the main decoder uses the borrowed layers
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
-        borrow_need = moe_cache_borrow_reserve(mctx.get());
+        const char * borrow = getenv("LLAMA_MOE_CACHE_BORROW");
+        if (borrow && strcmp(borrow, "0") == 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CACHE_BORROW=0 (disabled)\n", __func__);
+        } else {
+            borrow_need = moe_cache_borrow_reserve(mctx.get());
+        }
     }
 
     // reserve worst-case graph
@@ -3216,7 +3221,7 @@ bool llama_context::set_adapter_cvec(
     // one), so 512 MiB is comfortably below anything worth reclaiming.
     static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
 
-llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane) {
+llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane, llama_moe_cache ** prefill_lease) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3516,6 +3521,15 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
 
     // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
     llm_graph_result * & act = (lane == 0) ? gf_res_prev_active : gf_res_prev_active_lane;
+    if (prefill_lease && lane == 0 && !alt && moe_cache && gtype == LLM_GRAPH_TYPE_DEFAULT &&
+            model.arch == LLM_ARCH_NEMOCHONK &&
+            moe_cache->begin_prefill(lane_sched(0), ubatch.n_tokens,
+                !cparams.training && !cparams.cb_eval && !cparams.pipeline_parallel && loras->empty() &&
+                !cparams.moe_random_routing && ubatch.n_seqs_unq == 1 &&
+                (n_outputs <= 1 || cparams.embeddings_nextn))) {
+        *prefill_lease = moe_cache.get();
+        act = nullptr;
+    }
     // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
     // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
     // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
@@ -3563,6 +3577,22 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
             gf = nullptr;
         }
 
+        if (prefill_lease && *prefill_lease && (!gf || !(*prefill_lease)->prepare_prefill(gf) ||
+                !ggml_backend_sched_alloc_graph(lane_sched(lane), gf))) {
+            // No compute has run yet. Rebuild from the same inputs with normal copies.
+            (*prefill_lease)->end_prefill();
+            *prefill_lease = nullptr;
+            res->reset();
+            ggml_backend_sched_reset(lane_sched(lane));
+            ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
+            try {
+                gf = model.build_graph(gparams);
+            } catch (const std::exception & err) {
+                LLAMA_LOG_ERROR("%s: failed to build fallback graph: %s\n", __func__, err.what());
+                gf = nullptr;
+            }
+        }
+
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
         if (!gf) {
@@ -3571,36 +3601,38 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
-        // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
-        // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
-        // instead, so it needs neither narrow-2 nor the plain bypass for its alt scheduler (issue #560).
-        const bool is_draft = cparams.ctx_other != nullptr && !sched_child;
-        if (is_draft) {
-            for (const auto & d : model.devices) {
-                ggml_backend_dev_slab_compute_narrow2(d.dev, true);
-                // the second scheduler's small buffer is never served by the slab (narrow-2 holds one view)
-                ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
+        if (!(prefill_lease && *prefill_lease)) {
+            // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
+            // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
+            // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
+            // instead, so it needs neither narrow-2 nor the plain bypass for its alt scheduler (issue #560).
+            const bool is_draft = cparams.ctx_other != nullptr && !sched_child;
+            if (is_draft) {
+                for (const auto & d : model.devices) {
+                    ggml_backend_dev_slab_compute_narrow2(d.dev, true);
+                    // the second scheduler's small buffer is never served by the slab (narrow-2 holds one view)
+                    ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
+                }
             }
-        }
-        const bool alloc_ok = ggml_backend_sched_alloc_graph(lane_sched(lane), gf);
-        if (is_draft) {
-            for (const auto & d : model.devices) {
-                ggml_backend_dev_slab_compute_narrow2(d.dev, false);
-                ggml_backend_dev_slab_compute_plain(d.dev, false);
+            const bool alloc_ok = ggml_backend_sched_alloc_graph(lane_sched(lane), gf);
+            if (is_draft) {
+                for (const auto & d : model.devices) {
+                    ggml_backend_dev_slab_compute_narrow2(d.dev, false);
+                    ggml_backend_dev_slab_compute_plain(d.dev, false);
+                }
             }
-        }
-        if (!alloc_ok) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
-            if (moe_cache) {
-                moe_cache->borrow_invalidate();
+            if (!alloc_ok) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+                if (moe_cache) {
+                    moe_cache->borrow_invalidate();
+                }
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
             }
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
         }
 
-        act = res;
+        act = (prefill_lease && *prefill_lease) ? nullptr : res;
     }
 
     // set the input data for the input tensors
@@ -3626,14 +3658,33 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // One scheduler invocation owns both leased prefill banks. Never reuse a graph
+    // across lease generations, including on a failed allocation or aborted compute.
+    struct prefill_guard {
+        llama_moe_cache * cache = nullptr;
+        bool finish() {
+            auto * active = cache;
+            cache = nullptr;
+            return !active || active->end_prefill();
+        }
+        ~prefill_guard() { finish(); }
+    } lease;
+
     // halo-hybrid: the single-lane path. The two-lane pair path prepares its two consecutive ubatches on the two
     // lanes (prepare_ubatch) and computes them together with graph_compute_pair.
-    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
+    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0, &lease.cache);
     if (!res) {
         return nullptr;
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (lease.cache && !lease.cache->stage_layer(0)) {
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+    auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (!lease.finish() && status == GGML_STATUS_SUCCESS) {
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

@@ -15,6 +15,200 @@
 #include <intrin.h>
 #endif
 
+#if !defined(GGML_USE_MUSA)
+#include "ggml-cuda.h"
+#include "ggml-backend-impl.h"
+
+// The compute stream owns a bank from wait through release. A single producer
+// submits transfers, including the two optional pinned host bounce buffers.
+struct ggml_cuda_prefill {
+    int device;
+    cudaStream_t compute;
+    cudaStream_t transfer = nullptr;
+    cudaEvent_t ready_up[2] = {};
+    cudaEvent_t ready[2] = {};
+    cudaEvent_t free_bank[2] = {};
+    cudaEvent_t copied[2] = {};
+    cudaEvent_t ids_ev = nullptr;
+    void * host[2] = {};
+    void * ids_host = nullptr;
+    size_t ids_cap = 0;
+    int next = 0;
+};
+
+static constexpr size_t prefill_chunk = 8*1024*1024;
+
+bool ggml_cuda_prefill_free(ggml_cuda_prefill * p) {
+    if (!p) {
+        return true;
+    }
+    CUDA_CHECK(cudaSetDevice(p->device));
+    // Never hand memory back to decode while a producer or reader can still run.
+    if (p->transfer) {
+        CUDA_CHECK(cudaStreamSynchronize(p->transfer));
+        CUDA_CHECK(cudaStreamDestroy(p->transfer));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(p->compute));
+    for (int i = 0; i < 2; ++i) {
+        if (p->ready_up[i])  { CUDA_CHECK(cudaEventDestroy(p->ready_up[i])); }
+        if (p->ready[i])     { CUDA_CHECK(cudaEventDestroy(p->ready[i])); }
+        if (p->free_bank[i]) { CUDA_CHECK(cudaEventDestroy(p->free_bank[i])); }
+        if (p->copied[i])    { CUDA_CHECK(cudaEventDestroy(p->copied[i])); }
+        if (p->host[i])      { CUDA_CHECK(cudaFreeHost(p->host[i])); }
+    }
+    if (p->ids_ev)   { CUDA_CHECK(cudaEventDestroy(p->ids_ev)); }
+    if (p->ids_host) { CUDA_CHECK(cudaFreeHost(p->ids_host)); }
+    delete p;
+    return true;
+}
+
+bool ggml_cuda_prefill_reset(ggml_cuda_prefill * p, bool bounce) {
+    if (!p || cudaSetDevice(p->device) != cudaSuccess) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (cudaEventRecord(p->free_bank[i], p->compute) != cudaSuccess) {
+            return false;
+        }
+        if (bounce && !p->host[i]) {
+            if (cudaMallocHost(&p->host[i], prefill_chunk) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&p->copied[i], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventRecord(p->copied[i], p->transfer) != cudaSuccess) {
+                return false;
+            }
+        }
+    }
+    p->next = 0;
+    return true;
+}
+
+ggml_cuda_prefill * ggml_cuda_prefill_new(ggml_backend_t backend, bool bounce) {
+    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx.device);
+    auto * p = new ggml_cuda_prefill{ctx.device, ctx.stream()};
+    bool ok = cudaStreamCreateWithFlags(&p->transfer, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaEventCreateWithFlags(&p->ids_ev, cudaEventDisableTiming) == cudaSuccess;
+    for (int i = 0; ok && i < 2; ++i) {
+        ok = cudaEventCreateWithFlags(&p->ready_up[i], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p->ready[i], cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p->free_bank[i], cudaEventDisableTiming) == cudaSuccess;
+    }
+    ok = ok && ggml_cuda_prefill_reset(p, bounce);
+    if (!ok) {
+        (void) cudaGetLastError();
+        ggml_cuda_prefill_free(p);
+        return nullptr;
+    }
+    return p;
+}
+
+bool ggml_cuda_prefill_set_device(ggml_cuda_prefill * p) {
+    return p && cudaSetDevice(p->device) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_begin(ggml_cuda_prefill * p, int bank) {
+    return ggml_cuda_prefill_set_device(p) &&
+           cudaStreamWaitEvent(p->transfer, p->free_bank[bank], 0) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_copy(ggml_cuda_prefill * p, void * dst, const void * src,
+        size_t bytes, bool device, bool pinned) {
+    if (!src) {
+        return cudaMemsetAsync(dst, 0, bytes, p->transfer) == cudaSuccess;
+    }
+    if (device || pinned) {
+        return cudaMemcpyAsync(dst, src, bytes, device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+                p->transfer) == cudaSuccess;
+    }
+    // Pageable mappings are copied by a host worker, never a CUDA/HIP callback.
+    for (size_t off = 0; off < bytes; off += prefill_chunk) {
+        const int i = p->next;
+        const size_t n = std::min(prefill_chunk, bytes - off);
+        if (!p->host[i] || cudaEventSynchronize(p->copied[i]) != cudaSuccess) {
+            return false;
+        }
+        memcpy(p->host[i], (const char *) src + off, n);
+        if (cudaMemcpyAsync((char *) dst + off, p->host[i], n, cudaMemcpyHostToDevice, p->transfer) != cudaSuccess ||
+                cudaEventRecord(p->copied[i], p->transfer) != cudaSuccess) {
+            return false;
+        }
+        p->next ^= 1;
+    }
+    return true;
+}
+
+bool ggml_cuda_prefill_flush(ggml_cuda_prefill * p) {
+    if (!ggml_cuda_prefill_set_device(p) || !p->transfer) {
+        return false;
+    }
+    const cudaError_t err = cudaStreamQuery(p->transfer);
+    return err == cudaSuccess || err == cudaErrorNotReady;
+}
+
+bool ggml_cuda_prefill_ready_up(ggml_cuda_prefill * p, int bank) {
+    return cudaEventRecord(p->ready_up[bank], p->transfer) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_wait_up(ggml_cuda_prefill * p, int bank) {
+    return cudaSetDevice(p->device) == cudaSuccess &&
+           cudaStreamWaitEvent(p->compute, p->ready_up[bank], 0) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_ready(ggml_cuda_prefill * p, int bank) {
+    return cudaEventRecord(p->ready[bank], p->transfer) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_wait(ggml_cuda_prefill * p, int bank) {
+    return cudaSetDevice(p->device) == cudaSuccess &&
+           cudaStreamWaitEvent(p->compute, p->ready[bank], 0) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_release(ggml_cuda_prefill * p, int bank) {
+    return cudaSetDevice(p->device) == cudaSuccess &&
+           cudaEventRecord(p->free_bank[bank], p->compute) == cudaSuccess;
+}
+
+bool ggml_cuda_prefill_read_ids(ggml_cuda_prefill * p, const void * src,
+        size_t row_bytes, size_t src_pitch, size_t n_rows, int32_t * dst) {
+    const size_t total = row_bytes * n_rows;
+    if (!p || !src || !dst || total == 0 || cudaSetDevice(p->device) != cudaSuccess) {
+        return false;
+    }
+    if (total > p->ids_cap) {
+        if (p->ids_host) {
+            CUDA_CHECK(cudaFreeHost(p->ids_host));
+            p->ids_host = nullptr;
+            p->ids_cap = 0;
+        }
+        if (cudaMallocHost(&p->ids_host, total) != cudaSuccess) {
+            return false;
+        }
+        p->ids_cap = total;
+    }
+    const cudaError_t err = src_pitch == row_bytes
+        ? cudaMemcpyAsync(p->ids_host, src, total, cudaMemcpyDeviceToHost, p->compute)
+        : cudaMemcpy2DAsync(p->ids_host, row_bytes, src, src_pitch, row_bytes, n_rows, cudaMemcpyDeviceToHost, p->compute);
+    if (err != cudaSuccess ||
+            cudaEventRecord(p->ids_ev, p->compute) != cudaSuccess ||
+            cudaEventSynchronize(p->ids_ev) != cudaSuccess) {
+        return false;
+    }
+    memcpy(dst, p->ids_host, total);
+    return true;
+}
+
+bool ggml_cuda_prefill_drain(ggml_cuda_prefill * p, int last_bank, bool full) {
+    if (!p || cudaSetDevice(p->device) != cudaSuccess) {
+        return false;
+    }
+    if (!full && last_bank >= 0 && last_bank < 2) {
+        return cudaEventSynchronize(p->free_bank[last_bank]) == cudaSuccess;
+    }
+    return (!p->transfer || cudaStreamSynchronize(p->transfer) == cudaSuccess) &&
+           cudaStreamSynchronize(p->compute) == cudaSuccess;
+}
+#endif // !defined(GGML_USE_MUSA)
+
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
 // dst = a*x + y

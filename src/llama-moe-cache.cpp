@@ -8,6 +8,10 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+#include "ggml-cuda.h"
+#include <future>
+#endif
 #include "ggml-cpu.h"
 
 #include <algorithm>
@@ -113,6 +117,28 @@ struct moe_cache_lru {
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
         n_filled = 0;
+    }
+
+    // Detach overwritten slots from their old classes. Empty slots must precede
+    // hot entries in class zero for both victim implementations.
+    void invalidate_range(int32_t first, int32_t limit) {
+        for (int32_t s = limit - 1; s >= first; --s) {
+            const int32_t key = key_of[s];
+            if (key < 0) {
+                continue;
+            }
+            slot_map[key_layer(key)][key_expert(key)] = empty;
+            key_of[s] = -1;
+            --n_filled;
+            const int c = list_of[s];
+            if (prev[s] >= 0) { next[prev[s]] = next[s]; } else { head[c] = next[s]; }
+            if (next[s] >= 0) { prev[next[s]] = prev[s]; } else { tail[c] = prev[s]; }
+            list_of[s] = 0;
+            next[s] = head[0];
+            prev[s] = -1;
+            if (head[0] >= 0) { prev[head[0]] = s; } else { tail[0] = s; }
+            head[0] = s;
+        }
     }
 
     // move slot s to the most recently used end of list c
@@ -1084,6 +1110,129 @@ struct llama_moe_cache::impl {
         llama_moe_cache_scales scales;
     };
 
+    static bool enabled(const char * name) {
+        const char * env = getenv(name);
+        return env && strcmp(env, "1") == 0;
+    }
+
+    static bool enabled_default_true(const char * name) {
+        const char * env = getenv(name);
+        return !env || *env == '\0' || strcmp(env, "0") != 0;
+    }
+
+    struct prefill_stats {
+        size_t batches = 0, staged = 0, h2d = 0, d2d = 0, reused = 0, misses = 0, leased = 0, fallback = 0;
+        size_t selected = 0, skipped = 0, prestaged = 0, prestage_hits = 0;
+        double ids_ms = 0, stage_ms = 0, drain_ms = 0;
+        bool selective = false, lookahead = false;
+    } bulk;
+    const bool stream_prefill   = enabled_default_true("LLAMA_MOE_PREFILL_STREAM");
+    const bool stream_selective = stream_prefill && enabled_default_true("LLAMA_MOE_PREFILL_STREAM_SELECTIVE");
+    const bool stream_lookahead = stream_selective && enabled_default_true("LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD");
+    const bool trace_prefill    = enabled("LLAMA_MOE_PREFILL_TRACE");
+    bool prefill_logged = false;
+    std::vector<uint32_t> prefill_hits;
+
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    struct prefill_plan {
+        struct route {
+            int32_t il;
+            ggml_tensor * weights[2] = {};
+            ggml_tensor * ids = nullptr;
+            ggml_tensor * router_end = nullptr;
+            bool pinned[2] = {};
+        };
+        ggml_backend_sched_t sched = nullptr;
+        ggml_cuda_prefill * cuda = nullptr;
+        group * pool = nullptr;
+        int32_t head = 0;
+        int32_t stride = 0;
+        size_t pair_bytes = 0;
+        uint32_t ubatch_tokens = 0;
+        bool bounce = false;
+        bool selective = false;
+        bool lookahead = false;
+        std::vector<route> routes;
+        std::unordered_map<const ggml_tensor *, int> tags;
+        std::unordered_map<const ggml_tensor *, int> node_tags;
+        std::vector<int32_t> ids_buf;
+        std::vector<uint8_t> prestaged[2];
+        int64_t prestaged_ord[2] = { -1, -1 };
+        std::future<bool> producer;
+        size_t released = 0;
+        int phase = 0;
+        int32_t touched[2] = {};
+        bool guard_zeroed[2] = {};
+
+        static int tag(const ggml_tensor * node, void * user) {
+            auto & p = *static_cast<llama_moe_cache *>(user)->pimpl->plan;
+            if (node->op == GGML_OP_MUL_MAT_ID) {
+                const auto it = p.tags.find(node->src[0]);
+                return it == p.tags.end() ? 0 : it->second;
+            }
+            if (p.selective) {
+                const auto it = p.node_tags.find(node);
+                return it == p.node_tags.end() ? 0 : it->second;
+            }
+            return 0;
+        }
+
+        bool join() {
+            return !producer.valid() || producer.get();
+        }
+
+        static bool fence(ggml_backend_t backend, int tag, void * user) {
+            auto & cache = *static_cast<llama_moe_cache *>(user);
+            auto & p = *cache.pimpl->plan;
+            const int mag = std::abs(tag);
+            const size_t j = size_t(mag >> 2) - 1;
+            const int kind = mag & 3;
+            const int bank = int(j & 1);
+            if (backend != cache.pimpl->devices[0].backend || j != p.released) {
+                return false;
+            }
+            if (tag < 0 && kind == 2) {
+                if (!p.selective || p.phase != 0) {
+                    return false;
+                }
+                p.phase = 1;
+                return cache.stage_layer(j);
+            }
+            if (tag > 0 && kind == 1) {
+                if (p.phase != (p.selective ? 1 : 0) || !p.join() || !ggml_cuda_prefill_wait_up(p.cuda, bank)) {
+                    return false;
+                }
+                p.phase = 2;
+                if (j + 1 == p.routes.size()) {
+                    return true;
+                }
+                if (p.selective) {
+                    return !p.lookahead || cache.prestage_layer(j + 1);
+                }
+                return cache.stage_layer(j + 1);
+            }
+            if (tag > 0 && kind == 3) {
+                if (p.phase != 2 || !ggml_cuda_prefill_wait(p.cuda, bank)) {
+                    return false;
+                }
+                p.phase = 3;
+                return true;
+            }
+            if (tag < 0 && kind == 3) {
+                if (p.phase != 3 || !ggml_cuda_prefill_release(p.cuda, bank)) {
+                    return false;
+                }
+                ++p.released;
+                p.phase = 0;
+                return true;
+            }
+            return false;
+        }
+    };
+    ggml_cuda_prefill * cuda_prefill = nullptr;
+    std::unique_ptr<prefill_plan> plan;
+#endif
+
     struct stats {
         size_t hits   = 0;
         size_t misses = 0;
@@ -1709,6 +1858,12 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+        if (cuda_prefill) {
+            ggml_cuda_prefill_free(cuda_prefill);
+            cuda_prefill = nullptr;
+        }
+#endif
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
             download(g);
@@ -2869,6 +3024,13 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+        if (bulk.batches > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefill stream: batches = %zu, mode = %s, layers = %zu, selected = %zu, skipped = %zu, "
+                "prestaged = %zu (hits = %zu), h2d = %.2f MiB, d2d = %.2f MiB, leased = %.1f MiB, fallbacks = %zu\n",
+                bulk.batches, bulk.selective ? (bulk.lookahead ? "selective+lookahead" : "selective") : "dense",
+                bulk.staged, bulk.selected, bulk.skipped, bulk.prestaged, bulk.prestage_hits,
+                bulk.h2d/1048576.0, bulk.d2d/1048576.0, bulk.leased/1048576.0, bulk.fallback);
+        }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
@@ -2924,11 +3086,636 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
 
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+// One extra pair per bank is an MMQ guard. The pool's own sentinel is never leased.
+static int32_t prefill_head(int32_t slots, int32_t experts, size_t pair_bytes) {
+    const int64_t head = int64_t(slots) - 2*(int64_t(experts) + 1);
+    return head > 0 && size_t(head)*pair_bytes >= (size_t(1) << 30) ? int32_t(head) : -1;
+}
+
+static bool prefill_is_view_op(enum ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+}
+#endif
+
+bool llama_moe_cache::begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible) {
+    auto & c = *pimpl;
+    if (!c.stream_prefill) {
+        return false;
+    }
+    const char * env = getenv("LLAMA_MOE_PREFILL_STREAM_MIN_TOKENS");
+    char * end = nullptr;
+    const long threshold = env ? std::strtol(env, &end, 10) : 128;
+    // Keep all cache-lookup widths and the 65-row verifier on their normal path.
+    if (tokens <= 65 || tokens < ((env && (*end || threshold <= 0)) ? 128 : threshold)) {
+        return false;
+    }
+    ++c.bulk.fallback;
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    GGML_ASSERT(!c.plan);
+    if (!eligible || c.devices.size() != 1 || c.cpu_share != 0 || c.reader ||
+            ggml_backend_sched_get_n_copies(sched) != 1 || !ggml_backend_is_cuda(c.devices[0].backend)) {
+        return false;
+    }
+    auto p = std::make_unique<impl::prefill_plan>();
+    p->sched = sched;
+    for (int32_t il = 0; il < c.n_layer_main; ++il) {
+        const auto & l = c.layers[il];
+        if (l.ig < 0) {
+            continue;
+        }
+        auto & g = c.groups[l.ig];
+        if (l.phys_il != il || !g.host || l.experts.size() != 2 ||
+                l.experts[0]->type != GGML_TYPE_MXFP4 || l.experts[1]->type != GGML_TYPE_MXFP4 ||
+                l.experts[0]->ne[2] != l.experts[1]->ne[2] ||
+                !ggml_is_contiguous(l.experts[0]) || !ggml_is_contiguous(l.experts[1])) {
+            return false;
+        }
+        if (!c.is_borrowed(l.ig)) {
+            if (p->pool && p->pool != &g) {
+                return false;
+            }
+            p->pool = &g;
+        }
+        impl::prefill_plan::route route{il};
+        for (int ip = 0; ip < 2; ++ip) {
+            auto * w = l.experts[ip];
+            if (!w->data || !ggml_backend_buffer_is_host(w->buffer)) {
+                return false;
+            }
+            route.pinned[ip] = c.pins.has(w) || ggml_backend_buffer_get_type(w->buffer) == ggml_backend_cuda_host_buffer_type();
+            p->bounce |= !route.pinned[ip];
+        }
+        p->routes.push_back(route);
+    }
+    if (!p->pool || p->routes.size() < 2 || p->pool->banks.size() != 2) {
+        return false;
+    }
+    auto & pool = *p->pool;
+    for (const auto & r : p->routes) {
+        if (!llama_moe_cache_same_layout(pool.ref, c.layers[r.il].experts)) {
+            return false;
+        }
+    }
+    p->pair_bytes = pool.banks[0]->nb[2] + pool.banks[1]->nb[2];
+    p->stride = pool.lru.n_expert + 1;
+    p->head = prefill_head(pool.n_slots, pool.lru.n_expert, p->pair_bytes);
+    if (p->head < 0) {
+        return false;
+    }
+
+    ggml_backend_sched_synchronize(sched);
+    for (auto & g : c.groups) {
+        c.download(g);
+    }
+    p->selective = c.stream_selective;
+    p->lookahead = c.stream_lookahead;
+    p->ubatch_tokens = tokens;
+    const size_t hit_entries = c.layers.size() * size_t(pool.lru.n_expert);
+    if (c.prefill_hits.size() != hit_entries) {
+        c.prefill_hits.assign(hit_entries, 0);
+    }
+    if (!c.cuda_prefill) {
+        c.cuda_prefill = ggml_cuda_prefill_new(c.devices[0].backend, p->bounce);
+    } else if (!ggml_cuda_prefill_reset(c.cuda_prefill, p->bounce)) {
+        ggml_cuda_prefill_free(c.cuda_prefill);
+        c.cuda_prefill = ggml_cuda_prefill_new(c.devices[0].backend, p->bounce);
+    }
+    p->cuda = c.cuda_prefill;
+    if (!p->cuda) {
+        return false;
+    }
+    // Borrowed slots alias compute scratch. borrow_prepare will rebuild them on decode.
+    borrow_invalidate();
+    c.plan = std::move(p);
+    return true;
+#else
+    GGML_UNUSED(sched);
+    GGML_UNUSED(eligible);
+    return false;
+#endif
+}
+
+ggml_tensor * llama_moe_cache::prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    if (pimpl->plan) {
+        auto & p = *pimpl->plan;
+        for (size_t j = 0; j < p.routes.size(); ++j) {
+            auto & r = p.routes[j];
+            if (r.il != il) {
+                continue;
+            }
+            for (int ip = 0; ip < 2; ++ip) {
+                if (pimpl->layers[il].experts[ip] != w) {
+                    continue;
+                }
+                auto * bank = p.pool->banks[ip];
+                const size_t off = (p.head + (j & 1)*p.stride)*bank->nb[2];
+                auto * view = ggml_view_3d(g.ctx0, bank, w->ne[0], w->ne[1], w->ne[2], w->nb[1], w->nb[2], off);
+                ggml_format_name(view, "prefill.%s", w->name);
+                r.weights[ip] = view;
+                p.tags.emplace(view, int(j + 1)*4 + (ip == 0 ? 1 : 3));
+                return view;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(g);
+    GGML_UNUSED(w);
+    GGML_UNUSED(il);
+#endif
+    return nullptr;
+}
+
+bool llama_moe_cache::prepare_prefill(ggml_cgraph * graph) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    auto & p = *pimpl->plan;
+    // Verify every fence node in topological order before allowing any bank to be written.
+    const size_t stride_tags = p.selective ? 3 : 2;
+    size_t count = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * node = ggml_graph_node(graph, i);
+        const int tag = p.tag(node, this);
+        if (!tag) {
+            continue;
+        }
+        const int ord = int(count/stride_tags + 1);
+        const size_t step = count % stride_tags;
+        const int expected = p.selective
+            ? (step == 0 ? -(ord*4 + 2) : (step == 1 ? ord*4 + 1 : ord*4 + 3))
+            : (step == 0 ? ord*4 + 1 : ord*4 + 3);
+        if (tag != expected || prefill_is_view_op(node->op) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                !ggml_backend_supports_op(pimpl->devices[0].backend, node)) {
+            return false;
+        }
+        ggml_backend_sched_set_tensor_backend(p.sched, node, pimpl->devices[0].backend);
+        ++count;
+    }
+    if (count != stride_tags*p.routes.size() || p.tags.size() != 2*p.routes.size() ||
+            (p.selective && p.node_tags.size() != p.routes.size())) {
+        return false;
+    }
+    if (p.selective) {
+        for (const auto & r : p.routes) {
+            if (!r.ids || r.ids->type != GGML_TYPE_I32 || r.ids->nb[0] != sizeof(int32_t) || !r.router_end) {
+                return false;
+            }
+        }
+    }
+    ggml_backend_sched_set_prefill(p.sched, p.tag, p.fence, this);
+    return true;
+#else
+    GGML_UNUSED(graph);
+    return false;
+#endif
+}
+
+bool llama_moe_cache::prestage_layer(size_t ordinal) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    auto & c = *pimpl;
+    auto & p = *c.plan;
+    if (!p.selective || !p.lookahead || ordinal >= p.routes.size()) {
+        return true;
+    }
+    const auto & r = p.routes[ordinal];
+    const auto & l = c.layers[r.il];
+    const auto & pool = *p.pool;
+    const auto & lru = pool.lru;
+    const int n_expert = lru.n_expert;
+    const int bank = int(ordinal & 1);
+    if (n_expert <= 0) {
+        p.prestaged_ord[bank] = -1;
+        p.prestaged[bank].clear();
+        return true;
+    }
+
+    auto resident = [&](int e) {
+        if (&c.groups[l.ig] != &pool) {
+            return -1;
+        }
+        const int s = lru.slot_map[r.il][e];
+        return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
+    };
+
+    size_t k_override = 0;
+    bool has_override = false;
+    if (const char * env = getenv("LLAMA_MOE_PREFILL_LOOKAHEAD_K")) {
+        if (*env != '\0') {
+            char * end = nullptr;
+            const long val = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && val >= 0) {
+                has_override = true;
+                k_override = std::min<size_t>(size_t(val), size_t(n_expert));
+            }
+        }
+    }
+    if (has_override && k_override == 0) {
+        p.prestaged_ord[bank] = -1;
+        p.prestaged[bank].clear();
+        return true;
+    }
+
+    const size_t hit_base = size_t(r.il) * size_t(n_expert);
+    const bool have_hits = hit_base + size_t(n_expert) <= c.prefill_hits.size();
+    auto score_of = [&](int e) -> float {
+        const int32_t key = lru.make_key(r.il, e);
+        float sc = (key >= 0 && size_t(key) < lru.crf.size()) ? lru.crf[key] : 0.0f;
+        if (have_hits) {
+            sc += float(c.prefill_hits[hit_base + size_t(e)]);
+        }
+        return sc;
+    };
+
+    // Speculative hot-expert pre-stage:
+    // 1) Resident GPU-cache experts (fast D2D copy, zero PCIe H2D cost)
+    // 2) Top-K non-resident experts ranked by CRF + historical prefill frequency (or contiguous prefix if cold)
+    std::vector<uint8_t> pre(n_expert, 0);
+    size_t n_d2d = 0;
+    std::vector<int> non_res;
+    non_res.reserve(n_expert);
+    bool has_score = false;
+    for (int e = 0; e < n_expert; ++e) {
+        if (resident(e) >= 0) {
+            pre[e] = 1;
+            ++n_d2d;
+        } else {
+            if (score_of(e) > 0.0f) {
+                has_score = true;
+            }
+            non_res.push_back(e);
+        }
+    }
+
+    size_t h2d_budget = 0;
+    if (has_override) {
+        if (n_d2d > k_override) {
+            std::vector<int> res_list;
+            res_list.reserve(n_d2d);
+            for (int e = 0; e < n_expert; ++e) {
+                if (pre[e]) {
+                    res_list.push_back(e);
+                }
+            }
+            std::partial_sort(res_list.begin(), res_list.begin() + k_override, res_list.end(),
+                [&](int a, int b) {
+                    const float sa = score_of(a), sb = score_of(b);
+                    return sa != sb ? sa > sb : a < b;
+                });
+            pre.assign(n_expert, 0);
+            for (size_t i = 0; i < k_override; ++i) {
+                pre[res_list[i]] = 1;
+            }
+            n_d2d = k_override;
+        }
+        h2d_budget = k_override > n_d2d ? k_override - n_d2d : 0;
+    } else {
+        const size_t max_k = std::max<size_t>(1, size_t(n_expert) / 2);
+        const size_t min_k = std::min<size_t>(32, max_k);
+        const size_t k_tok = std::clamp<size_t>((size_t(p.ubatch_tokens) * size_t(n_expert)) / 8192, min_k, max_k);
+        const size_t half_k = std::max<size_t>(min_k / 2, k_tok / 2);
+        const size_t reduced = k_tok > n_d2d / 2 ? k_tok - n_d2d / 2 : 0;
+        h2d_budget = std::min<size_t>(k_tok, std::max<size_t>(half_k, reduced));
+    }
+    h2d_budget = std::min<size_t>(h2d_budget, non_res.size());
+
+    if (h2d_budget > 0) {
+        if (has_score && h2d_budget < non_res.size()) {
+            std::partial_sort(non_res.begin(), non_res.begin() + h2d_budget, non_res.end(),
+                [&](int a, int b) {
+                    const float sa = score_of(a), sb = score_of(b);
+                    return sa != sb ? sa > sb : a < b;
+                });
+        }
+        for (size_t i = 0; i < h2d_budget; ++i) {
+            pre[non_res[i]] = 1;
+        }
+    }
+
+    const size_t n_pre = n_d2d + h2d_budget;
+    if (n_pre == 0) {
+        p.prestaged_ord[bank] = -1;
+        p.prestaged[bank].clear();
+        return true;
+    }
+
+    p.prestaged[bank] = pre;
+    p.prestaged_ord[bank] = int64_t(ordinal);
+
+    auto submit = [&c, &p, ordinal, pre = std::move(pre), n_pre]() {
+        const int64_t t_st = ggml_time_us();
+        const auto & r = p.routes[ordinal];
+        const auto & l = c.layers[r.il];
+        const auto & pool = *p.pool;
+        const auto & lru = pool.lru;
+        const int bank = int(ordinal & 1);
+        if (!ggml_cuda_prefill_begin(p.cuda, bank)) {
+            return false;
+        }
+        auto resident = [&](int e) {
+            if (&c.groups[l.ig] != &pool) {
+                return -1;
+            }
+            const int s = lru.slot_map[r.il][e];
+            return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
+        };
+        for (int ip = 0; ip < 2; ++ip) {
+            for (int first = 0, last; first < lru.n_expert; first = last) {
+                if (!pre[first]) {
+                    last = first + 1;
+                    continue;
+                }
+                const int s = resident(first);
+                last = first + 1;
+                while (last < lru.n_expert && pre[last] &&
+                        resident(last) == (s < 0 ? -1 : s + last - first)) {
+                    ++last;
+                }
+                const size_t n = size_t(last - first);
+                const bool pad_next = last < lru.n_expert && !pre[last];
+                p.touched[bank] = std::max(p.touched[bank], pad_next ? last + 1 : last);
+                const auto * src = s < 0 ? l.experts[ip] : pool.banks[ip];
+                const size_t bytes = src->nb[2];
+                const size_t pad = pad_next ? std::min<size_t>(bytes, 512) : 0;
+                auto * dst = (char *) r.weights[ip]->data + first*bytes;
+                const auto * from = (const char *) src->data + (s < 0 ? first : s)*bytes;
+                const size_t copy_bytes = n*bytes + (s < 0 ? pad : 0);
+                if (!ggml_cuda_prefill_copy(p.cuda, dst, from, copy_bytes, s >= 0, r.pinned[ip])) {
+                    return false;
+                }
+                if (pad && s >= 0 && !ggml_cuda_prefill_copy(p.cuda, dst + n*bytes, nullptr, pad, false, false)) {
+                    return false;
+                }
+                (s < 0 ? c.bulk.h2d : c.bulk.d2d) += copy_bytes;
+                if (ip == 1) {
+                    (s < 0 ? c.bulk.misses : c.bulk.reused) += n;
+                }
+            }
+            if (!p.guard_zeroed[bank]) {
+                p.touched[bank] = p.stride;
+                auto * w = r.weights[ip];
+                if (!ggml_cuda_prefill_copy(p.cuda, (char *) w->data + ggml_nbytes(w), nullptr, w->nb[2], false, false)) {
+                    return false;
+                }
+            }
+            if (ip == 1) {
+                p.guard_zeroed[bank] = true;
+            }
+        }
+        c.bulk.prestaged += n_pre;
+        c.bulk.stage_ms += (ggml_time_us() - t_st)/1000.0;
+        return ggml_cuda_prefill_flush(p.cuda);
+    };
+    if (!p.bounce) {
+        return submit();
+    }
+    try {
+        p.producer = std::async(std::launch::async, submit);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+#else
+    GGML_UNUSED(ordinal);
+    return false;
+#endif
+}
+
+bool llama_moe_cache::stage_layer(size_t ordinal) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    auto & c = *pimpl;
+    auto & p = *c.plan;
+    if (!ordinal && (!p.selective || p.phase == 0)) {
+        --c.bulk.fallback;
+        ++c.bulk.batches;
+        c.bulk.leased = size_t(2)*p.stride*p.pair_bytes;
+        c.bulk.selective = p.selective;
+        c.bulk.lookahead = p.lookahead;
+        if (!c.prefill_logged) {
+            c.prefill_logged = true;
+            LLAMA_LOG_INFO("llama_moe_cache: prefill streaming active (mode=%s, leased=%.1f MiB, %zu layers, bounce=%d)\n",
+                p.selective ? (p.lookahead ? "selective+lookahead" : "selective") : "dense",
+                c.bulk.leased/1048576.0, p.routes.size(), (int) p.bounce);
+        }
+        if (p.selective) {
+            return !p.lookahead || prestage_layer(0);
+        }
+    }
+    const auto & r = p.routes[ordinal];
+    const auto & pool = *p.pool;
+    const auto & lru = pool.lru;
+    const int bank = int(ordinal & 1);
+    std::vector<uint8_t> used;
+    std::vector<uint8_t> to_copy;
+    size_t n_used = lru.n_expert;
+    size_t pre_hits = 0;
+    bool has_prestage = false;
+    double ids_ms = 0.0;
+    if (p.selective) {
+        const int64_t t_ids = ggml_time_us();
+        const size_t n_k = size_t(r.ids->ne[0]);
+        const size_t n_tok = size_t(r.ids->ne[1]);
+        p.ids_buf.resize(n_k*n_tok);
+        if (!ggml_cuda_prefill_read_ids(p.cuda, r.ids->data, n_k*sizeof(int32_t), r.ids->nb[1], n_tok, p.ids_buf.data())) {
+            return false;
+        }
+        // Ensure any in-flight lookahead bounce producer finishes before accessing shared plan/stats/transfer state.
+        if (!p.join()) {
+            return false;
+        }
+        used.assign(lru.n_expert, 0);
+        n_used = 0;
+        const size_t hit_base = size_t(r.il) * size_t(lru.n_expert);
+        const bool have_hits = hit_base + size_t(lru.n_expert) <= c.prefill_hits.size();
+        for (int32_t id : p.ids_buf) {
+            if (id < 0 || id >= lru.n_expert) {
+                return false;
+            }
+            if (!used[id]) {
+                used[id] = 1;
+                ++n_used;
+                if (have_hits) {
+                    ++c.prefill_hits[hit_base + size_t(id)];
+                }
+            }
+        }
+        to_copy = used;
+        has_prestage = p.prestaged_ord[bank] == int64_t(ordinal) && p.prestaged[bank].size() == size_t(lru.n_expert);
+        if (has_prestage) {
+            for (int e = 0; e < lru.n_expert; ++e) {
+                if (used[e] && p.prestaged[bank][e]) {
+                    to_copy[e] = 0;
+                    ++pre_hits;
+                }
+            }
+            c.bulk.prestage_hits += pre_hits;
+            p.prestaged_ord[bank] = -1;
+            p.prestaged[bank].clear();
+        }
+        ids_ms = (ggml_time_us() - t_ids)/1000.0;
+        c.bulk.ids_ms += ids_ms;
+        c.bulk.selected += n_used;
+        c.bulk.skipped += size_t(lru.n_expert) - n_used;
+    } else {
+        c.bulk.selected += size_t(lru.n_expert);
+    }
+    auto submit = [&c, &p, ordinal, used = std::move(used), to_copy = std::move(to_copy), n_used, pre_hits, has_prestage, ids_ms]() {
+        const int64_t t_st = ggml_time_us();
+        const auto & r = p.routes[ordinal];
+        const auto & l = c.layers[r.il];
+        const auto & pool = *p.pool;
+        const auto & lru = pool.lru;
+        const int bank = int(ordinal & 1);
+        if (has_prestage ? !ggml_cuda_prefill_set_device(p.cuda) : !ggml_cuda_prefill_begin(p.cuda, bank)) {
+            return false;
+        }
+        auto resident = [&](int e) {
+            if (&c.groups[l.ig] != &pool) {
+                return -1;
+            }
+            const int s = lru.slot_map[r.il][e];
+            return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
+        };
+        size_t layer_h2d = 0, layer_d2d = 0;
+        for (int ip = 0; ip < 2; ++ip) {
+            for (int first = 0, last; first < lru.n_expert; first = last) {
+                if (p.selective && !to_copy[first]) {
+                    last = first + 1;
+                    continue;
+                }
+                const int s = resident(first);
+                last = first + 1;
+                while (last < lru.n_expert && (!p.selective || to_copy[last]) &&
+                        resident(last) == (s < 0 ? -1 : s + last - first)) {
+                    ++last;
+                }
+                const size_t n = size_t(last - first);
+                // Pad only when expert `last` is truly unused by the router (!used[last]), never clobbering a pre-staged selected expert.
+                const bool pad_next = p.selective && last < lru.n_expert && !used[last];
+                p.touched[bank] = std::max(p.touched[bank], pad_next ? last + 1 : last);
+                const auto * src = s < 0 ? l.experts[ip] : pool.banks[ip];
+                const size_t bytes = src->nb[2];
+                const size_t pad = pad_next ? std::min<size_t>(bytes, 512) : 0;
+                auto * dst = (char *) r.weights[ip]->data + first*bytes;
+                const auto * from = (const char *) src->data + (s < 0 ? first : s)*bytes;
+                const size_t copy_bytes = n*bytes + (s < 0 ? pad : 0);
+                if (!ggml_cuda_prefill_copy(p.cuda, dst, from, copy_bytes, s >= 0, r.pinned[ip])) {
+                    return false;
+                }
+                if (pad && s >= 0 && !ggml_cuda_prefill_copy(p.cuda, dst + n*bytes, nullptr, pad, false, false)) {
+                    return false;
+                }
+                (s < 0 ? c.bulk.h2d : c.bulk.d2d) += copy_bytes;
+                (s < 0 ? layer_h2d : layer_d2d) += copy_bytes;
+                if (ip == 1) {
+                    (s < 0 ? c.bulk.misses : c.bulk.reused) += n;
+                }
+            }
+            if (!p.guard_zeroed[bank]) {
+                p.touched[bank] = p.stride;
+                auto * w = r.weights[ip];
+                if (!ggml_cuda_prefill_copy(p.cuda, (char *) w->data + ggml_nbytes(w), nullptr, w->nb[2], false, false)) {
+                    return false;
+                }
+            }
+            if (ip == 0) {
+                if (!ggml_cuda_prefill_ready_up(p.cuda, bank)) {
+                    return false;
+                }
+            } else {
+                p.guard_zeroed[bank] = true;
+                if (!ggml_cuda_prefill_ready(p.cuda, bank)) {
+                    return false;
+                }
+            }
+        }
+        ++c.bulk.staged;
+        const double st_ms = (ggml_time_us() - t_st)/1000.0;
+        c.bulk.stage_ms += st_ms;
+        if (c.trace_prefill) {
+            fprintf(stderr, "PREFILL_TRACE mode=%s ord=%zu il=%d used=%zu/%d pre_hit=%zu h2d_mib=%.2f d2d_mib=%.2f ids_ms=%.3f stage_ms=%.3f\n",
+                    p.selective ? (p.lookahead ? "selective_lookahead" : "selective") : "dense", ordinal, r.il, n_used, lru.n_expert,
+                    pre_hits, layer_h2d/1048576.0, layer_d2d/1048576.0, ids_ms, st_ms);
+        }
+        return true;
+    };
+    if (!p.bounce) {
+        return submit();
+    }
+    try {
+        p.producer = std::async(std::launch::async, submit);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+#else
+    GGML_UNUSED(ordinal);
+    return false;
+#endif
+}
+
+bool llama_moe_cache::end_prefill() {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    auto & c = *pimpl;
+    auto & p = *c.plan;
+    const bool complete = p.join() && p.phase == 0 && p.released == p.routes.size();
+    const int last_bank = p.routes.empty() ? -1 : int((p.routes.size() - 1) & 1);
+    const int64_t t_dr = ggml_time_us();
+    const bool drained = ggml_cuda_prefill_drain(p.cuda, last_bank, !complete);
+    c.bulk.drain_ms += (ggml_time_us() - t_dr)/1000.0;
+    ggml_backend_sched_set_prefill(p.sched, nullptr, nullptr, nullptr);
+    auto & g = *p.pool;
+    for (int bank = 0; bank < 2; ++bank) {
+        if (p.touched[bank]) {
+            const int first = p.head + bank*p.stride;
+            g.lru.invalidate_range(first, first + p.touched[bank]);
+            g.dev.host_newer = true;
+            g.dev.dev_newer = false;
+        }
+    }
+    // A corrupt or stale forward entry was treated as a miss during staging.
+    // Do not let such an alias become a decode hit after the lease is returned.
+    for (int il : g.layers) {
+        for (int e = 0; e < g.lru.n_expert; ++e) {
+            int32_t & s = g.lru.slot_map[il][e];
+            if (s != g.lru.empty && (s < 0 || s >= g.n_slots || g.lru.key_of[s] != g.lru.make_key(il, e))) {
+                s = g.lru.empty;
+                g.dev.host_newer = true;
+                g.dev.dev_newer = false;
+            }
+        }
+    }
+    // Keep the pool's final padding pair zero on a cancelled or failed traversal.
+    if (!complete) {
+        for (auto * w : g.banks) {
+            ggml_backend_tensor_memset(w, 0, g.n_slots*w->nb[2], w->nb[2]);
+        }
+    }
+    for (auto & route : p.routes) {
+        for (auto * view : route.weights) {
+            if (view) {
+                view->buffer = nullptr;
+                view->data = nullptr;
+                view->view_src = view->src[0] = nullptr;
+            }
+        }
+    }
+    c.plan.reset();
+    return complete && drained;
+#else
+    return false;
+#endif
+}
+
 bool llama_moe_cache::can_prefetch(const llm_graph_context & g, int32_t il) const {
     if (g.cparams.moe_random_routing || il < 0 || size_t(il) >= pimpl->layers.size()) {
         return false;
     }
     const int32_t ig = pimpl->layers[il].ig;
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+    if (pimpl->plan && pimpl->plan->selective) {
+        return ig >= 0;
+    }
+#endif
     return pimpl->prefetch && ig >= 0 && pimpl->lookup_in_graph(g, ig);
 }
 
@@ -2966,6 +3753,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+        if (pimpl->plan && pimpl->plan->selective) {
+            auto & p = *pimpl->plan;
+            for (size_t j = 0; j < p.routes.size(); ++j) {
+                if (p.routes[j].il == il) {
+                    ggml_tensor * end_node = nullptr;
+                    for (int k = ggml_graph_n_nodes(g.gf) - 1; k >= 0; --k) {
+                        ggml_tensor * cand = ggml_graph_node(g.gf, k);
+                        if (!prefill_is_view_op(cand->op)) {
+                            end_node = cand;
+                            break;
+                        }
+                    }
+                    if (end_node) {
+                        p.routes[j].ids = selected_experts;
+                        p.routes[j].router_end = end_node;
+                        p.node_tags.emplace(end_node, -(int(j + 1)*4 + 2));
+                    }
+                    break;
+                }
+            }
+        }
+#endif
         return skip();
     }
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
