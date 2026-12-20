@@ -2716,18 +2716,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    const bool defer_after_lookup = bool(after_lookup) && arch != LLM_ARCH_NEMOCHONK;
+
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
-    if (!after_lookup) {
+    if (!after_lookup || defer_after_lookup) {
         ggml_build_forward_expand(gf, cur);
     }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, bool(after_lookup) }, selected_experts);
 
     // Build independent work between the device cache fills and their first consumer.
-    // This is synchronous graph construction, never a CUDA host callback.
-    if (after_lookup) {
+    // This is synchronous graph construction, never a CUDA/HIP host callback.
+    if (after_lookup && !defer_after_lookup) {
         after_lookup();
         ggml_build_forward_expand(gf, cur);
     }
@@ -2897,7 +2899,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+                }, &build_experts, defer_after_lookup ? after_lookup : std::function<void()>{});
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

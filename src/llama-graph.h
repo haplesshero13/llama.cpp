@@ -1280,6 +1280,7 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+    mutable bool moe_tokens_counted = false; // one accounting input per graph, even across groups
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;

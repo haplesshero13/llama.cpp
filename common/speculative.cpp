@@ -315,6 +315,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // (optional) notify implementation when its draft output is truncated after draft()
+    virtual void on_draft_truncated(llama_seq_id /*seq_id*/, size_t /*n_draft*/) {}
+
     // optional: report a partial acceptance that the context could not apply
     // (checkpoint-restore path); accept() will not be called for that round
     virtual void accept_partial(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/) {}
@@ -3446,6 +3449,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
     }
 
+    void on_draft_truncated(llama_seq_id seq_id, size_t n_draft) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) sinfos.size()) {
+            sinfos[seq_id].n_draft_last = n_draft;
+        }
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other) {
             return;
@@ -4429,6 +4438,49 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+static int common_speculative_bucket_draft_len(int len) {
+    static const std::vector<int> buckets = []() {
+        std::vector<int> out;
+        const char * env = std::getenv("LLAMA_SPEC_VERIFY_BUCKETS");
+        if (env == nullptr || *env == '\0') {
+            return out;
+        }
+        const char * p = env;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == ',' || *p == ';') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            char * end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            if (v > 0 && v <= 1024) {
+                out.push_back((int) v);
+            }
+            p = end;
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }();
+    if (buckets.empty() || len <= buckets.front()) {
+        return len;
+    }
+    int best = buckets.front();
+    for (int b : buckets) {
+        if (b <= len) {
+            best = b;
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -4474,6 +4526,8 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
+                const size_t n_draft_raw = result.size();
+
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
@@ -4484,6 +4538,26 @@ void common_speculative_draft(common_speculative * spec) {
                             dp.result_q->resize(dp.n_max);
                         }
                     }
+                }
+
+                if (!result.empty()) {
+                    const int bucketed = common_speculative_bucket_draft_len((int) result.size());
+                    if (bucketed > 0 && bucketed < (int) result.size()) {
+                        SPC_DBG("bucketing draft from %zu to %d tokens\n", result.size(), bucketed);
+                        result.resize(bucketed);
+                        if (dp.result_q && (int) dp.result_q->size() > bucketed) {
+                            dp.result_q->resize(bucketed);
+                        }
+                    }
+                }
+
+                if (dp.result_q != nullptr) {
+                    auto & result_q = *dp.result_q;
+                    GGML_ASSERT(result_q.empty() || result_q.size() == result.size());
+                }
+
+                if (result.size() != n_draft_raw) {
+                    impl->on_draft_truncated(seq_id, result.size());
                 }
 
                 if (!result.empty()) {

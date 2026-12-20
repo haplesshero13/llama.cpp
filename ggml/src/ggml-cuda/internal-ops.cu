@@ -275,7 +275,12 @@ static bool cache_device_supported(const int device) {
 
 static int cache_fill_blocks() {
     static const int blocks = []() {
-        const char * env = std::getenv("LLAMA_CACHE_FILL_BLOCKS");
+        const char * name = "LLAMA_MOE_CACHE_FILL_CTAS";
+        const char * env  = std::getenv(name);
+        if (env == nullptr || *env == '\0') {
+            name = "LLAMA_CACHE_FILL_BLOCKS";
+            env  = std::getenv(name);
+        }
         if (env == nullptr || *env == '\0') {
             return CUDA_CACHE_FILL_BLOCKS;
         }
@@ -284,8 +289,8 @@ static int cache_fill_blocks() {
         if (end == env || *end != '\0') {
             return CUDA_CACHE_FILL_BLOCKS;
         }
-        const int clamped = (int) std::clamp<long>(v, 1, 16);
-        GGML_LOG_INFO("ggml_cuda: LLAMA_CACHE_FILL_BLOCKS=%d (effective)\n", clamped);
+        const int clamped = (int) std::clamp<long>(v, 1, 64);
+        GGML_LOG_INFO("ggml_cuda: %s=%d (effective)\n", name, clamped);
         return clamped;
     }();
     return blocks;
@@ -355,7 +360,8 @@ static bool cache_state_supported(
     return lru->type == GGML_TYPE_I32 && crf->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 &&
         last_use->type == GGML_TYPE_I64 && clock->type == GGML_TYPE_I64 &&
         (map == nullptr || (map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && ggml_are_same_shape(map, crf))) &&
-        ggml_are_same_shape(crf, last_use) && clock->ne[0] == crf->ne[1] + 2 && ggml_nelements(crf) <= INT32_MAX &&
+        ggml_are_same_shape(crf, last_use) && ggml_nelements(crf) <= INT32_MAX &&
+        (clock->ne[0] == crf->ne[1] + 2 || clock->ne[0] == crf->ne[1] + 5) &&
         il >= 0 && il < crf->ne[1] && n_slots > 0 && n_slots <= INT32_MAX/8 && n_class > 0 && n_class <= WARP_SIZE && decay->ne[0] >= n_class &&
         ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4;
 }
@@ -445,7 +451,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int stats_mode) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -632,6 +638,15 @@ static __global__ void cache_assign(
         st.log[0] = n_uniq - n_miss;
         st.log[1] = n_miss - n_host;
         st.log[2] = n_tokens;
+        // Count unique decisions here, including CPU rows served without a host callback.
+        // The next assign waits for book, which owns the first two counters.
+        if (stats_mode) {
+            st.clock[st.n_layer + 2] += n_host;
+            if (stats_mode == 2) {
+                st.clock[st.n_layer + 3] += n_miss - n_host;
+                st.clock[st.n_layer + 4] += n_uniq - n_miss;
+            }
+        }
     }
 }
 
@@ -707,11 +722,25 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
+    const bool stats = dst->src[5]->ne[0] == st.n_layer + 5;
+    const int stats_mode = stats ? (dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] ? 2 : 1) : 0;
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], stats_mode);
 }
+
+#if defined(GGML_USE_HIP)
+using cache_fill_vec4 = unsigned int __attribute__((ext_vector_type(4)));
+static __device__ __forceinline__ cache_fill_vec4 cache_fill_load_cs(const cache_fill_vec4 * p) {
+    return __builtin_nontemporal_load(p);
+}
+#else
+using cache_fill_vec4 = uint4;
+static __device__ __forceinline__ cache_fill_vec4 cache_fill_load_cs(const cache_fill_vec4 * p) {
+    return __ldcs(p);
+}
+#endif
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
@@ -753,23 +782,23 @@ static __global__ void cache_fill(
 
         int64_t n_vec = 0;
         if ((((uintptr_t) s | (uintptr_t) d) & 15) == 0) {
-            const int4 * s4 = (const int4 *) s;
-            int4       * d4 = (int4 *) d;
+            const cache_fill_vec4 * s4 = (const cache_fill_vec4 *) s;
+            cache_fill_vec4       * d4 = (cache_fill_vec4 *) d;
             n_vec = row_size/16;
             int64_t i = i0;
             // several loads in flight
             for (; i + 3*di < n_vec; i += 4*di) {
-                const int4 a0 = s4[i + 0*di];
-                const int4 a1 = s4[i + 1*di];
-                const int4 a2 = s4[i + 2*di];
-                const int4 a3 = s4[i + 3*di];
+                const cache_fill_vec4 a0 = cache_fill_load_cs(&s4[i + 0*di]);
+                const cache_fill_vec4 a1 = cache_fill_load_cs(&s4[i + 1*di]);
+                const cache_fill_vec4 a2 = cache_fill_load_cs(&s4[i + 2*di]);
+                const cache_fill_vec4 a3 = cache_fill_load_cs(&s4[i + 3*di]);
                 d4[i + 0*di] = a0;
                 d4[i + 1*di] = a1;
                 d4[i + 2*di] = a2;
                 d4[i + 3*di] = a3;
             }
             for (; i < n_vec; i += di) {
-                d4[i] = s4[i];
+                d4[i] = cache_fill_load_cs(&s4[i]);
             }
         }
         for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {

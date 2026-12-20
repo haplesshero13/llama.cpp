@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-cache.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -3789,9 +3790,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     // activation is quantized once for both instead of again after the segment boundary.  Node order only;
     // LLAMA_SHEXP_FIRST=0 restores the old order (A/B).
     static const bool shexp_first = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr || atoi(e) != 0; }();
-    ggml_tensor * ffn_shexp = nullptr;
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ffn_shexp =
+    auto build_shared_ffn = [&]() -> ggml_tensor * {
+        ggml_tensor * ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
                 model.layers[il].ffn_gate_shexp, NULL,
@@ -3799,34 +3799,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
-        if (shexp_first) {
-            ggml_build_forward_expand(gf, ffn_shexp);
-        }
-    }
-
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur_full ? cur_full : cur,
-            model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
-            nullptr,
-            n_expert, n_expert_used,
-            LLM_FFN_SILU, true,
-            hparams.expert_weights_scale,
-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
-    cb(moe_out, "ffn_moe_out", il);
-
-    if (cur_full != nullptr) {
-        // sequence parallelism: this device's tokens of the routed sum (reduce-scattered when the scatter is the
-        // node right behind the reduce point, which the immediate expansion keeps it)
-        moe_out = ggml_token_scatter(ctx0, moe_out, reduce_scatter);
-        ggml_build_forward_expand(gf, moe_out);
-    }
-
-    // shared experts, as in the Qwen3Next reference
-    if (ffn_shexp != nullptr) {
+        return ffn_shexp;
+    };
+    auto build_shared_gated = [&](ggml_tensor * ffn_shexp) -> ggml_tensor * {
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
         ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
         if (cur_full != nullptr) {
@@ -3843,6 +3818,57 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
+        return ffn_shexp;
+    };
+
+    const bool defer_shexp = model.layers[il].ffn_up_shexp != nullptr && cur_full == nullptr &&
+                             moe_cache && moe_cache->can_prefetch(*this, il);
+    ggml_tensor * ffn_shexp = nullptr;
+    bool shexp_gated = false;
+    std::function<void()> after_lookup;
+    if (defer_shexp) {
+        after_lookup = [&]() {
+            ffn_shexp = build_shared_gated(build_shared_ffn());
+            shexp_gated = true;
+            ggml_build_forward_expand(gf, ffn_shexp);
+        };
+    } else if (model.layers[il].ffn_up_shexp != nullptr) {
+        ffn_shexp = build_shared_ffn();
+        if (shexp_first) {
+            ggml_build_forward_expand(gf, ffn_shexp);
+        }
+    }
+
+    ggml_tensor * moe_out =
+        build_moe_ffn(cur_full ? cur_full : cur,
+            model.layers[il].ffn_gate_inp,
+            model.layers[il].ffn_up_exps,
+            model.layers[il].ffn_gate_exps,
+            model.layers[il].ffn_down_exps,
+            nullptr,
+            n_expert, n_expert_used,
+            LLM_FFN_SILU, true,
+            hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+            nullptr, model.layers[il].ffn_gate_up_exps,
+            nullptr, nullptr, 1e-5f, after_lookup);
+    cb(moe_out, "ffn_moe_out", il);
+
+    if (cur_full != nullptr) {
+        // sequence parallelism: this device's tokens of the routed sum (reduce-scattered when the scatter is the
+        // node right behind the reduce point, which the immediate expansion keeps it)
+        moe_out = ggml_token_scatter(ctx0, moe_out, reduce_scatter);
+        ggml_build_forward_expand(gf, moe_out);
+    }
+
+    // shared experts, as in the Qwen3Next reference
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        if (!ffn_shexp) {
+            ffn_shexp = build_shared_ffn();
+        }
+        if (!shexp_gated) {
+            ffn_shexp = build_shared_gated(ffn_shexp);
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
