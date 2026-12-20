@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -255,17 +256,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
+        auto mixer = [&]() -> ggml_tensor * {
+            auto * mixed = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+            write(l.hc_attn_mix, l.hc_attn_write, mixed);
+            return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
+        };
+        // Only the trunk has shortcut_moe_pos1. Both logits and latent use the original
+        // shortcut. Only the shared FFN needs the updated streams.
+        if (l.ffn_norm && shortcut && moe_cache && moe_cache->can_prefetch(*this, il)) {
+            cur = build_moe(nullptr, shortcut, il, mixer);
         } else {
-            cur = build_mqa(inp, cur, il);
-        }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
-        if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
+            cur = mixer();
+            if (l.ffn_norm && shortcut) {
                 cur = build_moe(cur, shortcut, il);
-            } else {
+            } else if (l.ffn_norm) {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
                         nullptr,    nullptr,
@@ -273,6 +277,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
+        }
+        if (l.ffn_norm) {
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
@@ -316,10 +322,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
+        const std::function<ggml_tensor *()> & mixer) {
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    auto build_shared = [&](ggml_tensor * input) {
+        return build_ffn(input,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    };
+    ggml_tensor * shared = nullptr;
+    std::function<void()> after_lookup;
+    if (mixer) {
+        after_lookup = [&]() {
+            x = mixer();
+            ggml_build_forward_expand(gf, x);
+            // Schedule the dense branch before the routed pass consumes filled slots.
+            shared = build_shared(x);
+            ggml_build_forward_expand(gf, shared);
+        };
+    }
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -330,14 +356,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, 1e-5f, after_lookup);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    if (!shared) {
+        shared = build_shared(x);
+    }
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 

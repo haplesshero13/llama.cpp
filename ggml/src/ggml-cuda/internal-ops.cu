@@ -529,10 +529,27 @@ static __global__ void cache_fill(
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
+    // The copy list is sparse. Vote on up to a warp of entries at once, after
+    // the producer dependency. A negative first entry alone is not a hit-only layer.
+    const int lane = threadIdx.x % WARP_SIZE;
+    int first = 0;
+    while (true) {
+        const int k = first + lane;
+        const ggml_cuda_thread_mask_t mask = ggml_cuda_ballot(k < n && fills[n + k] >= 0);
+        if (mask != 0) {
+            first += __ffsll((long long) mask) - 1;
+            break;
+        }
+        first += WARP_SIZE;
+        if (first >= n) {
+            return;
+        }
+    }
+
     const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int64_t di = (int64_t) gridDim.x*blockDim.x;
 
-    for (int k = 0; k < n; ++k) {
+    for (int k = first; k < n; ++k) {
         const int32_t src_row = fills[n + k];
         if (src_row < 0) {
             continue;

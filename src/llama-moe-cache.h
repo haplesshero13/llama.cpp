@@ -74,6 +74,9 @@ public:
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
+    // true only for a device lookup with side-stream fills (LLAMA_CHONK_MOE_PREFETCH, default on when cache is active)
+    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
+
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;

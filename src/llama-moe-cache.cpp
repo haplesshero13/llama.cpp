@@ -1207,10 +1207,15 @@ struct llama_moe_cache::impl {
     bool borrow_warned = false; // the banks moved between small ubatches
 
     int32_t n_layer_main = 0; // without the nextn layers
+    bool    prefetch     = true; // LLAMA_CHONK_MOE_PREFETCH: overlap independent work between device cache fills and their consumer
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        if (const char * env = getenv("LLAMA_CHONK_MOE_PREFETCH")) {
+            prefetch = *env == '\0' || (strcmp(env, "0") != 0 && strcmp(env, "false") != 0 && strcmp(env, "off") != 0 &&
+                                        strcmp(env, "FALSE") != 0 && strcmp(env, "OFF") != 0);
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -2917,6 +2922,14 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_t backend = pimpl->backend(b->il);
     GGML_ASSERT(ggml_backend_supports_op(backend, mm));
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+}
+
+bool llama_moe_cache::can_prefetch(const llm_graph_context & g, int32_t il) const {
+    if (g.cparams.moe_random_routing || il < 0 || size_t(il) >= pimpl->layers.size()) {
+        return false;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    return pimpl->prefetch && ig >= 0 && pimpl->lookup_in_graph(g, ig);
 }
 
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
