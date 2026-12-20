@@ -33,6 +33,8 @@ struct llama_sampler_chain {
     mutable int64_t t_sample_us;
 
     mutable int32_t n_sample;
+
+    bool draft_token_only = false; // private single-greedy MTP chain
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);

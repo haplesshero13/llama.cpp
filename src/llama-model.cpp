@@ -2,6 +2,7 @@
 
 #include "llama-arch.h"
 #include "llama-ext.h"
+#include "llama-sampler.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -4609,6 +4610,46 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     return res;
+}
+
+static llama_sampler * llama_attach_argmax_chain(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * pre = nullptr) {
+    auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (pre) {
+        llama_sampler_chain_add(chain, llama_sampler_clone(pre));
+    }
+    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+    auto * state = static_cast<llama_sampler_chain *>(chain->ctx);
+    // set_sampler can succeed even if an individual op failed the backend probe; the backend part of a
+    // chain is a prefix, so a backend greedy means the whole chain runs on the backend
+    if (!llama_set_sampler(ctx, seq_id, chain) || !state->samplers.back().is_backend) {
+        llama_set_sampler(ctx, seq_id, nullptr);
+        llama_sampler_free(chain);
+        return nullptr;
+    }
+    state->draft_token_only = true;
+    return chain;
+}
+
+llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id) {
+    const auto * model = llama_get_model(ctx);
+    if (model->arch != LLM_ARCH_NEMOCHONK || !model->hparams.n_layer_nextn ||
+            ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+    return llama_attach_argmax_chain(ctx, seq_id);
+}
+
+llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias) {
+    const auto * model = llama_get_model(ctx);
+    if (ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+    return llama_attach_argmax_chain(ctx, seq_id, logit_bias);
+}
+
+llama_token llama_draft_to_target(const llama_model * model, llama_token row) {
+    GGML_ASSERT(row >= 0 && (size_t) row < model->vocab.n_tokens());
+    return row;
 }
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {

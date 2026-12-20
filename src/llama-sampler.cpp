@@ -807,6 +807,11 @@ static void llama_sampler_chain_backend_apply(
             smpl_cur.ptr->iface->backend_apply(smpl_cur.ptr, ctx, gf, data);
         }
     }
+
+    if (chain->draft_token_only) {
+        GGML_ASSERT(data->sampled && !data->probs && !data->candidates);
+        data->logits = nullptr; // build_sampling would otherwise request a second, full D2H copy
+    }
 }
 
 static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {

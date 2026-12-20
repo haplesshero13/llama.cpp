@@ -17,6 +17,14 @@
 // llama architecture queries
 //
 
+// Install an owned, token-only chain on a supported MTP context. Caller detaches and frees it.
+LLAMA_API llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id);
+// v2_c3: the same token-only argmax chain for any GPU-output context, e.g. the target of a pure
+// greedy request, optionally after a clone of logit_bias (e.g. ignore_eos masking). Only the sampled
+// token is copied back, no logits row. Caller detaches and frees it.
+LLAMA_API llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias);
+LLAMA_API llama_token llama_draft_to_target(const llama_model * model, llama_token row);
+
 // all the LLM architectures known to the library
 LLAMA_API std::vector<llm_arch> llama_arch_all();
 

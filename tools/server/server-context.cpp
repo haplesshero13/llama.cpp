@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -274,6 +276,11 @@ struct server_slot {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
+    // v2_c3: token-only argmax chain on ctx_tgt for pure greedy requests. It stays attached between
+    // such requests, so the scheduler is not re-reserved (~22 ms) for every request
+    llama_sampler_ptr tgt_argmax;
+    std::vector<llama_logit_bias> tgt_argmax_bias; // the request bias it was built with
+
     common_memory mem;
 
     // multimodal
@@ -484,7 +491,9 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (!tgt_argmax) {
+            llama_set_sampler(ctx_tgt, id, nullptr); // a target argmax is kept, launch detaches it if unwanted
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2997,8 +3006,35 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            // v2_c3 (opt-in): a request whose CPU chain is a pure argmax verifies on a GPU argmax and
+            // copies back one token per row instead of a 1 MiB logits row plus a 262k-candidate sort
+            static const bool tgt_argmax_opt_in = [] {
+                const char * env = std::getenv("LLAMA_TARGET_GREEDY_ARGMAX");
+                return env && std::strcmp(env, "1") == 0;
+            }();
+            const llama_sampler * tgt_bias = nullptr; // e.g. ignore_eos: -inf on every EOG token
+            const bool want_tgt_argmax = tgt_argmax_opt_in && !need_pre_sample_logits &&
+                    (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                    common_sampler_is_argmax(slot.smpl.get(), &tgt_bias);
+            const auto & req_bias = task.params.sampling.logit_bias; // suppressed tokens are fixed per vocab
+            const bool same_bias = slot.tgt_argmax_bias.size() == req_bias.size() &&
+                    std::equal(req_bias.begin(), req_bias.end(), slot.tgt_argmax_bias.begin(),
+                        [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token == b.token && a.bias == b.bias; });
+            if (slot.tgt_argmax && (!want_tgt_argmax || !same_bias)) {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.tgt_argmax.reset();
+            }
+            if (!slot.tgt_argmax && want_tgt_argmax) {
+                slot.tgt_argmax.reset(llama_attach_target_argmax(ctx_tgt, slot.id, tgt_bias));
+                slot.tgt_argmax_bias = req_bias;
+                SLT_INF(slot, "target greedy argmax %s (%zu biased tokens)\n",
+                        slot.tgt_argmax ? "enabled" : "unavailable, using CPU sampling", req_bias.size());
+            }
+
             // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling) {
+            if (slot.tgt_argmax) {
+                // attached by llama_attach_target_argmax
+            } else if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
@@ -3015,6 +3051,11 @@ private:
             }
         } else {
             slot.smpl.reset();
+            if (slot.tgt_argmax) {
+                // logits or all-token outputs (decision, embedding) need ctx_tgt without the argmax
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.tgt_argmax.reset();
+            }
         }
 
         // the per-request limit takes priority over the global one

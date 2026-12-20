@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -2220,6 +2221,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
 
+    std::vector<bool> token_only;
+
     int32_t n_embd = 0;
 
     // One MTP draft driver, three modes (set once in the ctor):
@@ -2373,8 +2376,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
+        token_only.assign(n_seq, false);
+        const char * opt = std::getenv("LLAMA_DRAFT_GPU_ARGMAX");
+        const bool use_argmax = opt && std::strcmp(opt, "1") == 0 &&
+                !this->params.probabilistic && this->params.p_min == 0.0f;
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (use_argmax) {
+                    if (auto * fast = llama_attach_draft_argmax(ctx_dft, seq_id)) {
+                        backend_chains[seq_id] = fast;
+                        token_only[seq_id] = true;
+                        SPC_INF("MTP backend argmax enabled for seq_id=%d\n", (int) seq_id);
+                        continue;
+                    }
+                    SPC_WRN("MTP backend argmax unavailable for seq_id=%d, trying top-k\n", (int) seq_id);
+                }
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
 
@@ -2941,28 +2957,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                llama_token id;
+                const llama_token_data_array * cur_p = nullptr;
+                if (token_only[seq_id]) {
+                    // common_sampler_sample would first materialize the absent candidate array.
+                    const llama_token row = llama_get_sampled_token_ith(ctx_dft, i_last[seq_id]);
+                    id = llama_draft_to_target(llama_get_model(ctx_dft), row);
+                } else {
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+
+                    cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    // add drafted token for each sequence
+                    id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+
+                    // only collect very high-confidence draft tokens
+                    if (cur_p->data[0].p < params.p_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+                }
+
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
-
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
-
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
-
-                    continue;
-                }
-
                 common_sampler_accept(smpl, id, true);
 
                 auto & dp = dparams.at(seq_id);
