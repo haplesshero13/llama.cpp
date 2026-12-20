@@ -696,7 +696,8 @@ llama_model_loader::llama_model_loader(
     // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
     // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
     // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
-    this->host_experts_mode = host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP ? LLAMA_HOST_EXPERTS_MODE_PINNED : host_experts_mode;
+    this->host_experts_mode = (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP || llama_upstream_moe_cache_enabled())
+                              ? LLAMA_HOST_EXPERTS_MODE_PINNED : host_experts_mode;
     this->host_experts_limit_gib = host_experts_limit_gib;
     llama_host_experts_mode_apply(host_experts_mode, __func__);
     if (this->host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !this->use_mmap) {
@@ -1896,7 +1897,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        if (!buft && host_experts_store_arena && op == GGML_OP_MUL_MAT_ID &&
+        if (!buft && host_experts_store_arena && !llama_upstream_moe_cache_enabled() && op == GGML_OP_MUL_MAT_ID &&
                 tn.str().find("exps") != std::string::npos) {
             // wip/apu-expert-gtt P3, ARENA mode: an expert table is a HOLE in the read-only model mapping.  The
             // buffer type allocates nothing and pins nothing; `llama-model.cpp`'s `host_master_mapped` path puts

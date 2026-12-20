@@ -785,6 +785,8 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
+static void common_params_moe_cache_total(int mib);
+
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
 
@@ -902,6 +904,31 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
+
+    // Resolve --moe-cache-mib after both env vars and CLI args are parsed, so parse order relative to
+    // --upstream-moe-cache / LLAMA_UPSTREAM_MOE_CACHE=1 never matters.
+    if (params.upstream_moe_cache) {
+        common_set_env("LLAMA_UPSTREAM_MOE_CACHE", "1");
+        common_set_env("MOE_EXPERT_CACHE_MIB", "0");
+        common_set_env("MOE_EXPERT_CACHE_MIB_TOTAL", "0");
+        params.host_experts_mode = LLAMA_HOST_EXPERTS_MODE_PINNED;
+        if (params.moe_cache_mib >= 0) {
+            params.moe_cache_size = (size_t) params.moe_cache_mib * 1024ull * 1024ull;
+            fprintf(stderr, "info: --upstream-moe-cache: using upstream llama_moe_cache (%d MiB total); "
+                            "rdna-boosts moe-expert-cache arena disabled (MOE_EXPERT_CACHE_MIB=0, "
+                            "MOE_EXPERT_CACHE_MIB_TOTAL=0).\n", params.moe_cache_mib);
+        } else {
+            fprintf(stderr, "info: --upstream-moe-cache: rdna-boosts moe-expert-cache arena disabled "
+                            "(MOE_EXPERT_CACHE_MIB=0, MOE_EXPERT_CACHE_MIB_TOTAL=0).\n");
+        }
+    } else {
+        if (getenv("LLAMA_UPSTREAM_MOE_CACHE") != nullptr) {
+            common_set_env("LLAMA_UPSTREAM_MOE_CACHE", "0");
+        }
+        if (params.moe_cache_mib >= 0) {
+            common_params_moe_cache_total(params.moe_cache_mib);
+        }
+    }
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -3136,16 +3163,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
+        {"--upstream-moe-cache"},
+        {"--no-upstream-moe-cache"},
+        "opt-in: use upstream llama_moe_cache (internal GPU lookup/fill ops) instead of rdna-boosts\n"
+        "moe-expert-cache.cu, disabling MOE_EXPERT_CACHE_MIB / MOE_EXPERT_CACHE_MIB_TOTAL and keeping host experts\n"
+        "pinned in ROCm_Host (default: false; env: LLAMA_UPSTREAM_MOE_CACHE)",
+        [](common_params & params, bool value) {
+            params.upstream_moe_cache = value;
+        }
+    ).set_env("LLAMA_UPSTREAM_MOE_CACHE"));
+    add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold\n"
         "them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).\n"
-        "This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is\n"
-        "not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device",
-        [](common_params & /*params*/, int value) {
+        "By default this sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); with\n"
+        "--upstream-moe-cache (LLAMA_UPSTREAM_MOE_CACHE=1) it sizes upstream's llama_moe_cache instead",
+        [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            common_params_moe_cache_total(value);
+            params.moe_cache_mib = value;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(

@@ -1,10 +1,12 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -59,9 +61,9 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   clock    I64 [n_layer + 2]: tokens seen by each layer, then the hits and the misses of all layers
 //   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
 //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
-// the kernels read host memory at its host address and use warps of 32 lanes
+// the kernels read host memory at its host address and use warps of 32 lanes (gated on warp_size == 32 at runtime)
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 
 #define CUDA_CACHE_BLOCK_SIZE 256
@@ -71,6 +73,29 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
 
 static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
+
+static bool cache_device_supported(const int device) {
+    const auto & info = ggml_cuda_info();
+    return device >= 0 && device < info.device_count && info.devices[device].warp_size == 32;
+}
+
+static int cache_fill_blocks() {
+    static const int blocks = []() {
+        const char * env = std::getenv("LLAMA_CACHE_FILL_BLOCKS");
+        if (env == nullptr || *env == '\0') {
+            return CUDA_CACHE_FILL_BLOCKS;
+        }
+        char * end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0') {
+            return CUDA_CACHE_FILL_BLOCKS;
+        }
+        const int clamped = (int) std::clamp<long>(v, 1, 16);
+        GGML_LOG_INFO("ggml_cuda: LLAMA_CACHE_FILL_BLOCKS=%d (effective)\n", clamped);
+        return clamped;
+    }();
+    return blocks;
+}
 
 struct cache_state {
     int32_t     * map;      // [n_expert, n_layer], NULL for book
@@ -204,22 +229,22 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    const ggml_cuda_thread_mask_t m = ggml_cuda_ballot(empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+        return ggml_cuda_shfl(s, __ffsll((long long) m) - 1, WARP_SIZE);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+        const int64_t score_o = ggml_cuda_shfl_xor(score, offset, WARP_SIZE);
+        const int     src_o   = ggml_cuda_shfl_xor(src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = ggml_cuda_shfl(s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
 }
 
@@ -245,10 +270,12 @@ static __global__ void cache_assign(
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
+#ifndef GGML_USE_HIP
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
     }
+#endif
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
@@ -389,7 +416,7 @@ static __global__ void cache_assign(
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
             }
-            __syncwarp();
+            ggml_cuda_syncwarp();
         }
     }
     __syncthreads();
@@ -551,7 +578,10 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     return (const char *) (intptr_t) addr;
 }
 
-// true if the device reads and writes the host memory at its host address
+// true if the device reads and writes the host memory at its host address.
+// On HIP/ROCm discrete GPUs with UVA, hipHostMalloc (ROCm_Host) and mapped hipHostRegister buffers report
+// attr.type == hipMemoryTypeHost and attr.devicePointer == ptr; kernels dereference host directly, so
+// requiring devicePointer == ptr is necessary and exact.
 static bool ggml_cuda_internal_host_mapped(const void * ptr) {
     cudaPointerAttributes attr;
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
@@ -562,6 +592,7 @@ static bool ggml_cuda_internal_host_mapped(const void * ptr) {
 }
 
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
+    (void) cache_fill_blocks(); // initialize once during cache setup, before graph capture
     const ggml_tensor * fills = op->src[0];
     const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -628,7 +659,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     as.fills.push_back(dst);
 
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(cache_fill_blocks()), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
@@ -970,7 +1001,7 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
@@ -1089,17 +1120,18 @@ struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+    bool requires_warp32;
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy,        false },
+    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows,         false },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
-    { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
-    { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
-    { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
-    { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
+    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign, true  },
+    { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book,   true  },
+    { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill,   true  },
+    { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call,    true  },
+    { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add,     true  },
 #endif
 };
 
@@ -1116,8 +1148,15 @@ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tenso
     return nullptr;
 }
 
-bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
+bool ggml_cuda_internal_op_supported(int device, const ggml_tensor * op) {
     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    if (iop != nullptr && iop->requires_warp32 && !cache_device_supported(device)) {
+        return false;
+    }
+#else
+    GGML_UNUSED(device);
+#endif
     return iop != nullptr && iop->supported(op);
 }
 

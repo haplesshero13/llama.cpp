@@ -26,6 +26,9 @@ size_t host_experts_available_bytes();
 // route the requested `--host-experts` mode to the device API (issue #130); a no-op for the pinned/mmap modes.
 // Defined with the expert tier (`src/llama-expert-tier.cpp`) and called from both sides of the seam.
 void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func);
+// True when LLAMA_UPSTREAM_MOE_CACHE is enabled: bypasses rdna-boosts's ROCm_HostMap / pool placement so
+// upstream llama_moe_cache receives pinned ROCm_Host expert masters accepted by ggml_cuda_internal_host_mapped().
+bool llama_upstream_moe_cache_enabled();
 // `blk.12.ffn_gate_exps.weight` -> 12, or -1.  Declared here for the same reason as the two above: the GTT
 // store's planner (`src/llama-expert-gtt.cpp`, patch-restructure T7) needs it and it is defined with the host
 // expert tier.

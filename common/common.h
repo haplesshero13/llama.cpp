@@ -748,6 +748,8 @@ struct common_params {
     // option's deprecated alias.
     int32_t kv_resident_cells = 0;
 
+    bool   upstream_moe_cache  = false; // opt-in: use upstream llama_moe_cache instead of rdna-boosts moe-expert-cache.cu
+    int    moe_cache_mib       = -1;    // raw --moe-cache-mib value resolved after parsing against upstream_moe_cache
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 

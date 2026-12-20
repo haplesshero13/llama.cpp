@@ -41,12 +41,19 @@
 // Host-resident expert weights are always pinned (`ROCm_Host`): the GPU reads the host master in
 // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
 // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
+bool llama_upstream_moe_cache_enabled() {
+    const char * e = getenv("LLAMA_UPSTREAM_MOE_CACHE");
+    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0 &&
+           strcmp(e, "false") != 0 && strcmp(e, "off") != 0 &&
+           strcmp(e, "FALSE") != 0 && strcmp(e, "OFF") != 0;
+}
+
 void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func) {
     if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP) {
         LLAMA_LOG_WARN("%s: host_experts_mode=MMAP is unsupported (a pageable host master cannot be read "
                        "by a no-XNACK GPU, issue #116); using pinned instead\n", func);
     }
-    if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL) {
+    if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !llama_upstream_moe_cache_enabled()) {
         // issue #130: route through the device API (the pool is global in ggml-cuda, so any device serves;
         // a backend without the callback is a no-op).
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -68,6 +75,9 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
 ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
     if (dev == nullptr) {
         return nullptr;
+    }
+    if (llama_upstream_moe_cache_enabled()) {
+        return ggml_backend_dev_host_buffer_type(dev);
     }
     static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
     // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
@@ -345,7 +355,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
     // escape hatch.
     const char * tier_env = getenv("MOE_HOST_TIER");
     const bool force_tensor = tier_env != nullptr && strcmp(tier_env, "tensor") == 0;
-    const bool pinned_masters = force_tensor || host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED;
+    const bool pinned_masters = force_tensor || host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED ||
+                                llama_upstream_moe_cache_enabled();
     if (!pinned_masters) {
         for (const auto & c : cands) {
             host_experts_holes.insert(c.name);
