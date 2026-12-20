@@ -613,9 +613,12 @@ llama_context::llama_context(
         cparams.n_rs_seq = (uint32_t) atoi(e);
         rs_forced = true;
     }
-    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
-        LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
-                        __func__, cparams.n_rs_seq);
+    // NemoChonk's padded oracle expands each token into R steps. Only compact GDP stores real-token snapshots.
+    const bool padded_nemo = model.arch == LLM_ARCH_NEMOCHONK && !hparams.ssm_gdp_compact_state;
+    if (cparams.n_rs_seq > 0 && (padded_nemo || !llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+        llama_log_internal(padded_nemo ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_DEBUG,
+                           "%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
+                           __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
     }
 

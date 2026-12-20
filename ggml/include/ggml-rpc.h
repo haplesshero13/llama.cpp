@@ -16,10 +16,10 @@ extern "C" {
 // SIGMOID_BACK (re-base 261130, upstream ad50351f5) = 110.
 // 12 (re-base 261130, D101 option A): GGML_MAX_SRC 10 -> 12, so `rpc_tensor.src[]` is two entries wider
 // and the wire layout changes even though the op table does not -- a peer must refuse that too.
-#define RPC_PROTO_PATCH_VERSION    12
+#define RPC_PROTO_PATCH_VERSION    13
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

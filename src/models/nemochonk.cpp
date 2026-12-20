@@ -3,6 +3,25 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+// LLAMA_NEMOCHONK_GDP3: unset or 0 keeps the padded square delta-net graph (the correctness oracle), 1 runs the
+// rectangular delta product (ggml_gated_delta_product) on the square state rows, compact also stores the
+// [d_state, 64] state of a head (24 MiB instead of 48 MiB for 32 mixers with 24 heads, per sequence)
+enum nemochonk_gdp_mode {
+    NEMOCHONK_GDP_PADDED,
+    NEMOCHONK_GDP_NATIVE,
+    NEMOCHONK_GDP_COMPACT,
+};
+
+static nemochonk_gdp_mode nemochonk_gdp_mode_from_env() {
+    const char * env = getenv("LLAMA_NEMOCHONK_GDP3");
+    if (env == nullptr || *env == '\0' || strcmp(env, "0") == 0) {
+        return NEMOCHONK_GDP_PADDED;
+    }
+    return strcmp(env, "compact") == 0 ? NEMOCHONK_GDP_COMPACT : NEMOCHONK_GDP_NATIVE;
+}
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -25,6 +44,7 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
 
     hparams.ssm_householder_count = 3;
+    hparams.ssm_gdp_compact_state = nemochonk_gdp_mode_from_env() == NEMOCHONK_GDP_COMPACT;
     hparams.relu_clamp            = 16.0f;
 
     std::string bias;
@@ -389,22 +409,56 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
-
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
-    auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
-    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+
+    // Compact GDP uses F32 snapshot planes (like the conv history), never pending-input replay.
+    GGML_ASSERT(!hparams.ssm_gdp_compact_state || states->type == GGML_TYPE_F32);
+    const bool native = hparams.ssm_gdp_compact_state ||
+        (nemochonk_gdp_mode_from_env() != NEMOCHONK_GDP_PADDED && states->type == GGML_TYPE_F32);
+
+    ggml_tensor * out;
+    if (native) {
+        // the [d, v] part of each head of a square state row, or the whole compact row
+        const int64_t cols = hparams.ssm_gdp_compact_state ? v : d;
+        const size_t  esz  = ggml_element_size(states);
+        auto * rows  = build_rs(inp, states, hparams.n_embd_s(), s);
+        auto * state = ggml_view_4d(ctx0, rows, d, v, h, s, d*esz, d*cols*esz, rows->nb[1], 0);
+        // Bound the output for long prompts and reserve enough space for shorter verification batches.
+        const int64_t slots = std::min(t, (int64_t) cparams.n_rs_seq + 1);
+        auto * res = ggml_gated_delta_product_ext(ctx0,
+                ggml_reshape_4d(ctx0, q,    d, h, t,   s),
+                ggml_reshape_4d(ctx0, k,    d, h, r*t, s),
+                value,
+                ggml_reshape_4d(ctx0, g,    1, h, t,   s),
+                ggml_reshape_4d(ctx0, beta, 1, h, r*t, s), state, (int32_t) slots);
+        cb(res, "gdp_out", il);
+
+        const size_t fsz = sizeof(float);
+        // [column data, head, active sequence, rollback distance]. The cache plane spans ALL cells.
+        auto * new_state = ggml_view_4d(ctx0, res, d*v, h, s, slots,
+                d*v*fsz, d*v*h*fsz, d*v*h*s*fsz, v*h*n_tokens*fsz);
+        auto * state_dst = ggml_view_4d(ctx0, states, d*v, h, s, slots,
+                d*cols*esz, states->nb[1], inp->mctx->get_size()*states->nb[1], inp->mctx->get_head()*states->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+
+        out = ggml_view_2d(ctx0, res, v*h, n_tokens, res->nb[1], 0);
+    } else {
+        // decay on the first update, read on the last one
+        q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+        g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+
+        // the delta-net kernel expects a square state
+        value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+        auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+        out = build_recurrent_attn(inp, states,
+                ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, value, d, h, t*r, s),
+                ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
+                ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+        out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+    }
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

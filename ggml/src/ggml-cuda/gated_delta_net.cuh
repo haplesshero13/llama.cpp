@@ -48,3 +48,7 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// ggml_gated_delta_product: S_k = 128, R = 3, F32 or BF16 q/k/v (see gated_delta_product_cuda)
+bool ggml_cuda_gated_delta_product_supported(int device, const ggml_tensor * op);
+void ggml_cuda_op_gated_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
