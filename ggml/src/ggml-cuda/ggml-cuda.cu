@@ -12626,6 +12626,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                // With split-join enabled, a fused gate+up+GLU MUL_MAT_ID kernel reads both up and gate banks
+                // in one launch while down_exps continues streaming; join an adjacent sibling MUL_MAT_ID sharing
+                // the same fill ids before attempting fusion.
+                if (!ggml_cuda_fusion_disabled() && node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    for (int sib_off : { 1, 2 }) {
+                        if (i + sib_off < cgraph->n_nodes) {
+                            const ggml_tensor * sib = cgraph->nodes[i + sib_off];
+                            if (sib->op == GGML_OP_MUL_MAT_ID && sib->src[2] == node->src[2]) {
+                                ggml_cuda_internal_async_join(*cuda_ctx, sib);
+                                break;
+                            }
+                            if (sib->op != GGML_OP_ADD_ID) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 // the window gather of a recorded replay-row conv: the conv launch reads the cache row itself
                 if (node == cuda_ctx->gdn_row_rec.g2) {
                     continue;

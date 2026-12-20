@@ -840,10 +840,98 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
     return as.streams[i];
 }
 
+static bool cache_split_join_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_MOE_CACHE_SPLIT_JOIN");
+        return env == nullptr || *env == '\0' || strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool cache_is_fill(const ggml_tensor * node) {
+    const char * id = ggml_internal_op_id(node);
+    return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+}
+
+static const ggml_tensor * cache_fill_unwrap(const ggml_tensor * src) {
+    if (ggml_cuda_is_view_or_noop(src) || cache_is_fill(src)) {
+        return src->src[0];
+    }
+    return nullptr;
+}
+
+static bool cache_node_depends_on_fill(const ggml_tensor * node, const ggml_tensor * fill_op) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = cache_fill_unwrap(src)) {
+            if (src == fill_op) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool cache_node_reads_rows(const ggml_tensor * node, const ggml_tensor * rows) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+            if (cache_overlap(src, rows)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int cache_pick_fill_stream(ggml_cuda_internal_async & as) {
+    for (int s = 0; s < CUDA_CACHE_FILL_STREAMS; ++s) {
+        bool busy = false;
+        for (const auto & f : as.fills) {
+            if (f.stream == s) {
+                busy = true;
+                break;
+            }
+        }
+        if (!busy) {
+            return s;
+        }
+    }
+    const int s = as.fill_next % CUDA_CACHE_FILL_STREAMS;
+    as.fill_next = (as.fill_next + 1) % CUDA_CACHE_FILL_STREAMS;
+    return s;
+}
+
+static void cache_join_fill_at(ggml_backend_cuda_context & ctx, size_t idx) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    const int stream_idx = as.fills[idx].stream;
+    cache_stream_wait(as, ctx.stream(), as.streams[stream_idx]);
+    as.fills.erase(as.fills.begin() + idx);
+}
+
+// Per-tensor split-join: wait only on open fills whose destination rows are read by node
+// (e.g. join up_exps before mul_mat_id(up) while down_exps continues streaming on its side stream).
+static bool cache_join_fill_for(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    bool joined = false;
+    for (size_t i = 0; i < as.fills.size(); ) {
+        if (cache_node_depends_on_fill(node, as.fills[i].op) &&
+                cache_node_reads_rows(node, as.fills[i].rows)) {
+            cache_join_fill_at(ctx, i);
+            joined = true;
+        } else {
+            ++i;
+        }
+    }
+    return joined;
+}
+
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
-    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
+    bool waited[CUDA_CACHE_FILL_STREAMS] = {};
+    for (const auto & f : as.fills) {
+        if (f.stream >= 0 && f.stream < CUDA_CACHE_FILL_STREAMS && !waited[f.stream]) {
+            cache_stream_wait(as, ctx.stream(), as.streams[f.stream]);
+            waited[f.stream] = true;
+        }
     }
     as.fills.clear();
 }
@@ -858,16 +946,23 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     GGML_ASSERT(host != nullptr);
 
     // a copy to the rows of an open copy runs after it
-    for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open->src[1], rows)) {
-            cache_join_fills(ctx);
-            break;
+    for (size_t i = 0; i < as.fills.size(); ) {
+        if (cache_overlap(as.fills[i].rows, rows)) {
+            if (cache_split_join_enabled()) {
+                cache_join_fill_at(ctx, i);
+            } else {
+                cache_join_fills(ctx);
+                break;
+            }
+        } else {
+            ++i;
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+    const int stream_idx = cache_pick_fill_stream(as);
+    cudaStream_t side = cache_side_stream(as, stream_idx);
     cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
+    as.fills.push_back({ dst, rows, stream_idx });
 
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(cache_fill_blocks()), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
@@ -899,22 +994,19 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
 }
 
-static bool cache_is_fill(const ggml_tensor * node) {
-    const char * id = ggml_internal_op_id(node);
-    return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
-}
-
 // true if the node takes the result of an open copy, also through views
 // a copy that takes it only passes the list on
 static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
     if (cache_is_fill(node)) {
         return false;
     }
-    for (int j = 0; j < GGML_MAX_SRC; ++j) {
-        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
-            if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
-                return true;
-            }
+    const bool split = cache_split_join_enabled() && node->op == GGML_OP_MUL_MAT_ID;
+    for (const auto & f : as.fills) {
+        if (!cache_node_depends_on_fill(node, f.op)) {
+            continue;
+        }
+        if (!split || cache_node_reads_rows(node, f.rows)) {
+            return true;
         }
     }
     return false;
@@ -1256,13 +1348,31 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
         as.books.clear();
     }
 
-    // a node that takes the result of an open copy, or writes to the list that an open copy reads
-    join = node == nullptr || cache_reads_fill(as, node);
-    for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
-        join = cache_overlap(node, as.fills[i]);
-    }
-    if (join && !as.fills.empty()) {
-        cache_join_fills(ctx);
+    // a node that takes the result of an open copy, or writes to the list or rows of an open copy
+    if (!as.fills.empty()) {
+        if (node == nullptr) {
+            cache_join_fills(ctx);
+        } else if (!cache_is_fill(node)) {
+            for (size_t i = 0; i < as.fills.size(); ) {
+                if (cache_overlap(node, as.fills[i].op) || cache_overlap(node, as.fills[i].rows)) {
+                    if (cache_split_join_enabled()) {
+                        cache_join_fill_at(ctx, i);
+                    } else {
+                        cache_join_fills(ctx);
+                        break;
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            if (!as.fills.empty()) {
+                if (cache_split_join_enabled() && node->op == GGML_OP_MUL_MAT_ID) {
+                    (void) cache_join_fill_for(ctx, node);
+                } else if (cache_reads_fill(as, node)) {
+                    cache_join_fills(ctx);
+                }
+            }
+        }
     }
 
     // a node that takes the result of an open host call waits for its function
