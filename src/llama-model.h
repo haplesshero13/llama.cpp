@@ -966,6 +966,7 @@ struct llama_model {
 
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
+    std::vector<llama_token> draft_output_vocab_map; // NemoChonk prefix, indexed by output row
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark

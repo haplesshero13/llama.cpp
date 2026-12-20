@@ -2321,6 +2321,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         ml.plan_host_expert_placement(n_layer_trunk());
 
+        const int64_t map_id = gguf_find_key(ml.metadata, "nemochonk.draft_output_vocab_map");
+        if (map_id >= 0) {
+            if (arch != LLM_ARCH_NEMOCHONK || !ml.load_mtp || !hparams.n_layer_nextn ||
+                    vocab.n_tokens() != 262144 || gguf_get_kv_type(ml.metadata, map_id) != GGUF_TYPE_ARRAY ||
+                    gguf_get_arr_type(ml.metadata, map_id) != GGUF_TYPE_INT32 ||
+                    gguf_get_arr_n(ml.metadata, map_id) != 32768) {
+                throw std::runtime_error("invalid NemoChonk MTP draft output vocabulary");
+            }
+            const auto * ids = static_cast<const char *>(gguf_get_arr_data(ml.metadata, map_id));
+            draft_output_vocab_map.resize(32768);
+            for (int32_t i = 0; i < 32768; ++i) {
+                // Fallback logits use prefix layout. Never silently accept another ordering.
+                int32_t id;
+                memcpy(&id, ids + i*sizeof(id), sizeof(id));
+                if (id != i) {
+                    throw std::runtime_error("NemoChonk MTP requires an identity prefix map");
+                }
+                draft_output_vocab_map[i] = id;
+            }
+        }
+
         // call the per-model loading function
         load_arch_tensors(ml);
 
@@ -4641,15 +4662,44 @@ llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_
 
 llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias) {
     const auto * model = llama_get_model(ctx);
-    if (ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+    // a reduced draft vocab would need llama_draft_to_target(); the target always has the full vocab
+    if (!model->draft_output_vocab_map.empty() ||
+            ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return nullptr;
     }
     return llama_attach_argmax_chain(ctx, seq_id, logit_bias);
 }
 
 llama_token llama_draft_to_target(const llama_model * model, llama_token row) {
-    GGML_ASSERT(row >= 0 && (size_t) row < model->vocab.n_tokens());
-    return row;
+    const auto & map = model->draft_output_vocab_map;
+    GGML_ASSERT(row >= 0 && (size_t) row < (map.empty() ? model->vocab.n_tokens() : map.size()));
+    return map.empty() ? row : map[row];
+}
+
+static bool draft_token_only(const llm_graph_params & params) {
+    // Unified KV allows sparse sequence IDs. Check every owner of every output,
+    // just like needs_raw_logits(), before producing a compact logits tensor.
+    if (params.samplers.empty()) {
+        return false;
+    }
+    const auto & batch = params.ubatch;
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        if (!batch.output[i]) {
+            continue;
+        }
+        for (int32_t j = 0; j < batch.n_seq_id[i]; ++j) {
+            if (!params.samplers.count(batch.seq_id[i][j])) {
+                return false;
+            }
+        }
+    }
+    for (const auto & entry : params.samplers) {
+        auto * chain = llama_sampler_chain_get(entry.second, -1);
+        if (!chain || !static_cast<const llama_sampler_chain *>(chain->ctx)->draft_token_only) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
@@ -4657,6 +4707,14 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+
+    if (!draft_output_vocab_map.empty() && llm->res->t_logits && !draft_token_only(params)) {
+        // Reserve, CPU sampling and top-k retain the public full-vocab logits layout.
+        auto * logits = llm->res->t_logits;
+        const int64_t missing = (int64_t) vocab.n_tokens() - logits->ne[0];
+        auto * tail = ggml_new_tensor_2d(llm->ctx0, GGML_TYPE_F32, missing, logits->ne[1]);
+        llm->res->t_logits = ggml_concat(llm->ctx0, logits, ggml_fill(llm->ctx0, tail, -INFINITY), 0);
+    }
 
     // add the LM head (if the context outputs logits)
     llm->build_logits();
@@ -5355,6 +5413,10 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
+    if (!draft_output_vocab_map.empty() && tn.tensor == LLM_TENSOR_OUTPUT &&
+            tn.suffix && strcmp(tn.suffix, "weight") == 0) {
+        return create_tensor(*ml, tn, { hparams.n_embd, (int64_t) draft_output_vocab_map.size() }, flags);
+    }
     return create_tensor(*ml, tn, ne, flags);
 }
 
