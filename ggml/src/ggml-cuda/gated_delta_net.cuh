@@ -18,6 +18,14 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
 
+// same op with the beta UNARY(sigmoid) fused in: beta_presig is the sigmoid's input (decode/verify band only)
+void ggml_cuda_op_gated_delta_net_beta_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * beta_presig,
+                                               const ggml_cuda_gated_delta_net_fused_cache * cache);
+int ggml_cuda_gdn_beta_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+int ggml_cuda_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy);
+
 // the inputs that the kernel computes itself: q and k as rms_norm + scale of the raw rows, beta as the sigmoid of
 // the logits, the gate as softplus(alpha + dt)*a. alpha has the strides of beta
 struct ggml_cuda_gated_delta_net_prologue {
@@ -40,3 +48,7 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// ggml_gated_delta_product: S_k = 128, R = 3, F32 or BF16 q/k/v (see gated_delta_product_cuda)
+bool ggml_cuda_gated_delta_product_supported(int device, const ggml_tensor * op);
+void ggml_cuda_op_gated_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

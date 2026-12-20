@@ -165,6 +165,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_DFLASH,           "dflash"           },
     { LLM_ARCH_MISTRAL4,         "mistral4"         },
     { LLM_ARCH_MISTRAL_LARGE4,   "mistral-large4"   },
+    { LLM_ARCH_NEMOCHONK,        "nemochonk"        },
     { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
     { LLM_ARCH_MIMO2,            "mimo2"            },
     { LLM_ARCH_STEP35,           "step35"           },
@@ -258,6 +259,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERT_WEIGHTS_NORM,               "%s.expert_weights_norm"               },
     { LLM_KV_EXPERT_LATENT_LENGTH,              "%s.expert_latent_length"              },
     { LLM_KV_EXPERT_GATING_FUNC,                "%s.expert_gating_func"                },
+    { LLM_KV_ROUTER_BIAS_SPACE,                 "%s.router_bias_space"                 },
     { LLM_KV_EXPERT_GROUP_SCALE,                "%s.expert_group_scale"                },
     { LLM_KV_EXPERTS_PER_GROUP,                 "%s.experts_per_group"                 },
     { LLM_KV_MOE_EVERY_N_LAYERS,                "%s.moe_every_n_layers"                },
@@ -424,6 +426,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_SPLIT_TENSORS_COUNT, "split.tensors.count" },
 
     { LLM_KV_SSM_CONV_KERNEL,    "%s.ssm.conv_kernel"    },
+    { LLM_KV_SSM_DECAY_MIN,      "%s.ssm.decay_min"      },
     { LLM_KV_SSM_INNER_SIZE,     "%s.ssm.inner_size"     },
     { LLM_KV_SSM_STATE_SIZE,     "%s.ssm.state_size"     },
     { LLM_KV_SSM_TIME_STEP_RANK, "%s.ssm.time_step_rank" },
@@ -643,6 +646,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_CONT_HIDDEN_ROUTE,                      "cont_hidden_route" },
     { LLM_TENSOR_CONT_HIDDEN,                            "cont_hidden" },
     { LLM_TENSOR_CONT_OUTPUT,                            "cont_output" },
+    { LLM_TENSOR_HC_HEAD_READ,                           "hc_head_read" },
+    { LLM_TENSOR_HC_MOE_READ,                            "blk.%d.hc_moe_read" },
     { LLM_TENSOR_HC_ATTN_MIX,                            "blk.%d.hc_attn_mix" },
     { LLM_TENSOR_HC_ATTN_READ,                           "blk.%d.hc_attn_read" },
     { LLM_TENSOR_HC_ATTN_WRITE,                          "blk.%d.hc_attn_write" },
@@ -1349,6 +1354,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_CONT_HIDDEN_ROUTE,          {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CONT_HIDDEN,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CONT_OUTPUT,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_HEAD_READ,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_MOE_READ,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_HC_ATTN_MIX,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_HC_ATTN_READ,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_HC_ATTN_WRITE,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1515,6 +1522,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_METIS16:
         case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_K3:
@@ -1551,6 +1559,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
 
 bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_NEMOCHONK: // compact GDP only, checked at context creation
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_RAON1_MINI:
@@ -1607,6 +1616,15 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_PLAMO2:
         case LLM_ARCH_MINICPM3:
         case LLM_ARCH_GEMMA3N:
+        // gemma4 (target) is allowed under tensor split when the model is fully GPU-resident or
+        // layer-offloaded: upstream #28965/#29294 fixed the fused-QKV split, and a fully resident
+        // 3x R9700 run is byte-identical to `-sm layer`.  The one config that still cannot split is
+        // a host-resident expert table (the segmented `ffn_gate_up_exps` upload) -- that is rejected
+        // at the params level in llama-model.cpp, not here, so the arch itself stays allowed.  The
+        // MTP draft head (`gemma4-assistant`) is a single layer pinned to rotation 0 while it reads
+        // the target's rotating KV caches, so its meta ratio check asserts; reject it explicitly so
+        // an MTP load fails cleanly and a non-MTP load proceeds (issue #99).
+        case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_MAMBA:
         case LLM_ARCH_MAMBA2:
         case LLM_ARCH_JAMBA:
@@ -1633,6 +1651,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_MINIMAX_M3:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MISTRAL_LARGE4:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MELLUM: // [TAG_MOE_AMAX_SCALE]
         case LLM_ARCH_FLINT:  // [TAG_MOE_AMAX_SCALE]
         case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
@@ -1644,6 +1663,19 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_LIMITE:
             return false;
+        case LLM_ARCH_QWEN4EXP:
+            // qwen4exp (Flash-Next) tensor split runs the fused QSA/HC/WS4
+            // ops through the meta backend and is validated on ROCm/HIP only
+            // (3x R9700, byte-identical to CPU).  On backends that cannot run
+            // those fused ops on-device (Vulkan, Metal, SYCL, CPU) the graph
+            // portions fall back to CPU and the meta splitter cannot reconcile
+            // the mirrored-vs-split operand states (abort at graph reserve), and
+            // CUDA (NVIDIA) is untested, so keep upstream's unsupported there.
+#ifdef GGML_USE_HIP
+            return true;
+#else
+            return false;   // TODO: validate NVIDIA CUDA tensor split, then allow GGML_USE_CUDA too
+#endif
         default:
             return true;
     }
@@ -1672,6 +1704,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF: // the head tensors are not saved
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF2:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_VLLM_DECISION2:
             return false;

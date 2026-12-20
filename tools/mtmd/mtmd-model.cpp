@@ -24,6 +24,100 @@
 #include <array>
 #include <functional>
 #include <float.h>
+#include <memory>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+// CPU weights: map the file instead of reading it into anonymous memory, so the pages are file-backed (the kernel
+// can drop and re-read them; they never count as the process's anonymous memory).  Returns false when the mapping
+// cannot serve every tensor (the caller then reads as before).  MTMD_MMAP=0 turns it off.
+// Every tensor's file offset must sit on the buffer type's alignment BEFORE the host-pointer buffer is created:
+// ggml_backend_cpu_buffer_from_ptr() asserts a TENSOR_ALIGNMENT-aligned pointer, so a legal GGUF whose
+// general.alignment is 16 (or 8) and whose data section is off the 32-byte boundary must fall back to the read
+// path rather than abort there.
+static bool mtmd_map_cpu_weights(mtmd_model & model, ggml_backend_buffer_type_t buft, const std::string & fname,
+                                 const std::map<std::string, size_t> & tensor_offset) {
+#if defined(__linux__) || defined(__APPLE__)
+    const char * env = getenv("MTMD_MMAP");
+    if (env != nullptr && atoi(env) == 0) {
+        return false;
+    }
+    // the CPU buffer type carries no device (ggml-backend.cpp: `.device = NULL // FIXME`), so look the device up
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev == nullptr || buft != ggml_backend_dev_buffer_type(dev)) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.buffer_from_host_ptr) {
+        return false;
+    }
+    // the span of every tensor in the context, and the largest one
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    size_t lo = SIZE_MAX, hi = 0, max_size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        auto it = tensor_offset.find(t->name);
+        if (it == tensor_offset.end() || it->second % align != 0) {
+            return false;
+        }
+        lo = std::min(lo, it->second);
+        hi = std::max(hi, it->second + ggml_nbytes(t));
+        max_size = std::max(max_size, ggml_nbytes(t));
+    }
+    if (hi == 0) {
+        return false;
+    }
+    const int fd = open(fname.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t) st.st_size < hi) {
+        close(fd);
+        return false;
+    }
+    // private + writable: a later in-place write gets its own copy of the page instead of a fault
+    void * addr = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) {
+        return false;
+    }
+    const size_t len = st.st_size;
+    std::shared_ptr<void> map(addr, [len](void * p) { munmap(p, len); });
+    char * base = (char *) addr;
+    if ((uintptr_t) (base + lo) % align != 0) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, base + lo, hi - lo, max_size);
+    if (buf == nullptr) {
+        return false;
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        char * p = base + tensor_offset.at(t->name);
+        if ((uintptr_t) p % align != 0 || ggml_backend_tensor_alloc(buf, t, p) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            for (ggml_tensor * u = ggml_get_first_tensor(model.ctx_data.get()); u; u = ggml_get_next_tensor(model.ctx_data.get(), u)) {
+                u->data = nullptr;
+                u->buffer = nullptr;
+            }
+            return false;
+        }
+    }
+    model.data_map = std::move(map);
+    model.buf.reset(buf);
+    LOG_INF("%s: %s: %.2f MiB of CPU weights mapped from the file (MTMD_MMAP=0: read into memory)\n", __func__,
+            fname.c_str(), (hi - lo) / 1024.0 / 1024.0);
+    return true;
+#else
+    GGML_UNUSED(model); GGML_UNUSED(buft); GGML_UNUSED(fname); GGML_UNUSED(tensor_offset);
+    return false;
+#endif
+}
 
 //
 // mtmd_model_loader
@@ -47,7 +141,8 @@ struct mtmd_model_loader {
     mtmd_model_loader(const char * fname,
             bool skip_tensors = false,
             mtmd_progress_callback progress_cb = nullptr,
-            void * progress_user_data = nullptr)
+            void * progress_user_data = nullptr,
+            bool scan = false)
         : fname(fname),
           progress_callback(progress_cb),
           progress_callback_user_data(progress_user_data) {
@@ -58,7 +153,7 @@ struct mtmd_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        ctx_gguf = gguf_context_ptr(scan ? gguf_init_from_file_scan(fname, params) : gguf_init_from_file(fname, params));
         if (!ctx_gguf.get()) {
             throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -508,8 +603,15 @@ struct mtmd_model_loader {
                             if (n_tokens_per_side * patch_size > std::sqrt(std::numeric_limits<int>::max())) {
                                 throw std::runtime_error("Pixtral preprocessing image size is too large");
                             }
-                            hparams.image_resize_pad         = PAD_NONE;
-                            hparams.image_floor_before_align = true;
+                            hparams.image_resize_pad = PAD_NONE;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
                             hparams.set_limit_image_tokens(0, n_tokens_per_side * n_tokens_per_side);
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
@@ -870,13 +972,18 @@ struct mtmd_model_loader {
                         hparams.set_default_max_tokens(32*32);
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                     {
                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
                         hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
                         hparams.rope_theta = 10000.0f;
                         hparams.muse_glimmer_patch_temporal = 2;
                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
-                        get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        const bool is_1_5 = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+                        hparams.video_pool_factor      = is_1_5 ? 2 : 1;
+                        hparams.video_max_frame_tokens = is_1_5 ? 256 : 144;
+                        hparams.video_max_frames       = is_1_5 ? 600 : 96;
                         hparams.set_limit_image_tokens(1, 4096);
                         hparams.set_default_max_tokens(32*32);
                     } break;
@@ -2293,6 +2400,7 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -4721,11 +4829,14 @@ struct mtmd_model_loader {
                 total_data_size += ggml_nbytes(t);
             }
 
-            // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            // alloc memory and offload data (CPU weights: map the file when possible, see mtmd_map_cpu_weights)
+            const bool mapped = !no_alloc && mtmd_map_cpu_weights(model, buft, fname, tensor_offset);
+            if (!mapped) {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            if (!no_alloc) {
+            if (!no_alloc && !mapped) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
@@ -4756,6 +4867,12 @@ struct mtmd_model_loader {
                     }
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+            } else if (mapped) {
+                // the mapping is the load: report the completed progress the read loop would have reached
+                LOG_DBG("%s: mapped %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+                if (progress_callback && !progress_callback(1.0f, progress_callback_user_data)) {
+                    throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
+                }
             } else {
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
@@ -4922,7 +5039,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,
         params.progress_callback,
-        params.progress_callback_user_data);
+        params.progress_callback_user_data,
+        params.model_scan);
+
+    // the same scan as the text model's (llama_model_scan_check): an mmproj file can carry a hidden payload just as well
+    if (params.model_scan) {
+        const std::string text = gguf_get_scan_report(loader.ctx_gguf.get());
+        const size_t eol = text.find('\n');
+        if (gguf_get_scan_findings(loader.ctx_gguf.get()) != 0) {
+            throw std::runtime_error(mtmd_format("model scan: %s holds data that loaders never read, a known way to hide a payload "
+                "in a model file:\n%sif you trust this file, --no-model-scan (LLAMA_ARG_MODEL_SCAN=0) skips the check",
+                fname, eol == std::string::npos ? "" : text.substr(eol + 1).c_str()));
+        }
+        LOG_INF("%s: model scan: %s: no hidden data (%s)\n", __func__, fname, text.substr(0, eol).c_str());
+    }
 
     auto load = [&](mtmd_modality modality) {
         auto model = std::make_unique<mtmd_model>();
@@ -4980,9 +5110,9 @@ int mtmd_model::image_max_tokens() const {
     return hparams.image_max_pixels / patch_area;
 }
 
-int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
-    const int n_total = n_output_tokens(img);
+    const int n_total = n_output_tokens(img, is_video);
     const auto & proj = proj_type;
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
@@ -4999,6 +5129,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->nx() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -5018,7 +5153,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
     return n_total;
 }
 
-int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
     const auto & proj = proj_type;
     switch (proj) {
@@ -5036,6 +5171,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->ny() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -5067,7 +5207,7 @@ int64_t mtmd_graph_fish_rt_a::n_tokens(int64_t n_rows) {
     return n_rows + 2 * std::max<int64_t>(0, n_blocks - 1);
 }
 
-int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
 
     // for models with fixed size image, the input image is already pre-processed and resized to square
@@ -5143,6 +5283,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                const int x_patch = img->nx() / (params.patch_size * eff_ds);
+                const int y_patch = img->ny() / (params.patch_size * eff_ds);
+                n_patches = x_patch * y_patch;
+            } break;
         case PROJECTOR_TYPE_LFM3VL:
             {
                 // dynamic size (2 conv, so double patch size)
@@ -5507,6 +5654,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_MINIMAX_M3:
             return mm_merger_fc2_b->ne[0];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_INKLING2V:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
@@ -5654,6 +5802,8 @@ int mtmd_model::n_temporal_merge() const {
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LFM3VL:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_LING3VL:
             return 2;

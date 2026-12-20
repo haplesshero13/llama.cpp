@@ -19,6 +19,32 @@ extern "C" {
 #endif
 #define GGML_CUDA_MAX_DEVICES       16
 
+// Optional split fences for a leased CUDA/HIP expert arena. Tags encode ordinal
+// and phase: positive starts a split (low 2 bits == 3 also ends it), negative
+// ends a split.
+typedef int  (*ggml_prefill_tag)(const struct ggml_tensor *, void *);
+typedef bool (*ggml_prefill_fence)(ggml_backend_t, int, void *);
+GGML_API void ggml_backend_sched_set_prefill(ggml_backend_sched_t sched,
+        ggml_prefill_tag tag, ggml_prefill_fence fence, void * user);
+
+struct ggml_cuda_prefill;
+GGML_BACKEND_API struct ggml_cuda_prefill * ggml_cuda_prefill_new(ggml_backend_t backend, bool bounce);
+GGML_BACKEND_API bool ggml_cuda_prefill_reset(struct ggml_cuda_prefill * p, bool bounce);
+GGML_BACKEND_API bool ggml_cuda_prefill_set_device(struct ggml_cuda_prefill * p);
+GGML_BACKEND_API bool ggml_cuda_prefill_begin(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_copy(struct ggml_cuda_prefill * p, void * dst, const void * src,
+        size_t bytes, bool device, bool pinned);
+GGML_BACKEND_API bool ggml_cuda_prefill_flush(struct ggml_cuda_prefill * p);
+GGML_BACKEND_API bool ggml_cuda_prefill_ready_up(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_wait_up(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_ready(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_wait(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_release(struct ggml_cuda_prefill * p, int bank);
+GGML_BACKEND_API bool ggml_cuda_prefill_read_ids(struct ggml_cuda_prefill * p, const void * src,
+        size_t row_bytes, size_t src_pitch, size_t n_rows, int32_t * dst);
+GGML_BACKEND_API bool ggml_cuda_prefill_drain(struct ggml_cuda_prefill * p, int last_bank, bool full);
+GGML_BACKEND_API bool ggml_cuda_prefill_free(struct ggml_cuda_prefill * p);
+
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
 
@@ -41,6 +67,20 @@ GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+
+// wip/flash-next-prefill: the H2D transport's buffer COUNT -- how many host-weight sets the staging pipeline
+// holds.  ONE number, because the scheduler's pipeline depth, this backend's stage slots and the slab's transport
+// region (and, through the `slab_stage_slots` device hook, the Meta backend's per-device depth) must agree: a
+// region carved for fewer buffers than the pipeline uses makes `ggml_cuda_slab_arena_alloc_transient` refuse the
+// fills, and every staged input falls back to the scheduler's serial upload.
+//
+// It is chosen LATE, from the MoE expert cache's SETTLED arena (the residency rule in
+// `ggml_cuda_moe_transport_decide`), not from the free VRAM at startup: the buffers are a carve INSIDE the slab,
+// so their cost is the decode hot set they take out of the arena.  `ggml_backend_cuda_transport_bufs_set` is the
+// only writer and ignores a second, different value (a count that follows every arena re-size flaps).
+// `GGML_SCHED_PIPELINE_BUFS` overrides the count -- a user override always wins, and `set` then declines.
+GGML_BACKEND_API int  ggml_backend_cuda_transport_bufs(void);
+GGML_BACKEND_API void ggml_backend_cuda_transport_bufs_set(int n);
 
 #ifdef  __cplusplus
 }

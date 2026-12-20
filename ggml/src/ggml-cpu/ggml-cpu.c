@@ -2225,6 +2225,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
+        case GGML_OP_FLASH_ATTN_QSA:
+            {
+                ggml_compute_forward_flash_attn_qsa(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_BACK:
             {
                 int32_t t = ggml_get_op_params_i32(tensor, 0);
@@ -2251,6 +2255,25 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_UNARY:
             {
                 ggml_compute_forward_unary(params, tensor);
+            } break;
+        case GGML_OP_ALL_GATHER:
+            {
+                // single backend: the result is a plain copy of the input
+                ggml_compute_forward_dup(params, tensor);
+            } break;
+        case GGML_OP_TOKEN_SCATTER:
+            {
+                // single backend: a copy of the token slice that starts at op_params[1] (0 unless the
+                // meta backend split the tokens across devices, which never runs on the CPU)
+                if (params->ith == 0) {
+                    const int32_t axis = ggml_get_op_params_i32(tensor, 0);
+                    const int32_t off  = ggml_get_op_params_i32(tensor, 1);
+                    const struct ggml_tensor * src = tensor->src[0];
+                    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(tensor));
+                    const size_t offs = (size_t) off * src->nb[axis];
+                    GGML_ASSERT(offs + ggml_nbytes(tensor) <= ggml_nbytes(src));
+                    memcpy(tensor->data, (const char *) src->data + offs, ggml_nbytes(tensor));
+                }
             } break;
         case GGML_OP_GLU:
             {
@@ -2284,6 +2307,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_GATED_DELTA_PRODUCT:
+            {
+                ggml_compute_forward_gated_delta_product(params, tensor);
+            } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
@@ -2304,6 +2331,30 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_HC_MIX:
+            {
+                ggml_compute_forward_hc_mix(params, tensor);
+            } break;
+        case GGML_OP_HC_COMBINE:
+            {
+                ggml_compute_forward_hc_combine(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_TOPK:
+            {
+                ggml_compute_forward_indexer_topk(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_FILL:
+            {
+                ggml_compute_forward_indexer_fill(params, tensor);
+            } break;
+        case GGML_OP_INDEXER_SCORE:
+        case GGML_OP_KV_POOL:
+            {
+                // GPU-only fused indexer ops (no CPU forward): the CPU plan
+                // phase above already aborts on them ("op not implemented")
+                // before compute is ever reached.
+                GGML_ABORT("fatal error");
+            }
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2455,9 +2506,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     }
 
     switch (node->op) {
+        case GGML_OP_TOKEN_SCATTER:
+            {
+                n_tasks = 1;
+            } break;
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
+        case GGML_OP_ALL_GATHER:
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
         case GGML_OP_ACC:
@@ -2483,10 +2539,15 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_GATED_DELTA_PRODUCT:
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_HC_MIX:
+        case GGML_OP_HC_COMBINE:
+        case GGML_OP_INDEXER_TOPK:
+        case GGML_OP_INDEXER_FILL:
             {
                 n_tasks = n_threads;
             } break;
@@ -2624,6 +2685,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
+        case GGML_OP_FLASH_ATTN_QSA:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
@@ -3227,6 +3289,22 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
+                case GGML_OP_GATED_DELTA_PRODUCT:
+                    {
+                        // the state, the delta and the converted k/q row of each thread
+                        const int64_t S_k = node->src[0]->ne[0];
+                        const int64_t S_v = node->src[2]->ne[0];
+                        cur = (S_k*S_v + S_v + S_k) * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_HC_MIX:
+                    {
+                        // per-token scratch: xn [hc_dim] + lo [hc_lr] + gate [hc_dim]
+                        const int64_t hc      = ggml_get_op_params_i32(node, 0);
+                        const int64_t hc_lr   = node->src[2]->ne[1];
+                        const int64_t hc_dim  = node->src[0]->ne[0] * hc;
+                        const int64_t per_thread = 2*hc_dim + hc_lr;
+                        cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
                 case GGML_OP_COUNT:
                     {
                         GGML_ABORT("fatal error");
@@ -3418,6 +3496,26 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
     return state->pending;
 }
 
+#ifdef _WIN32
+static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state, bool allow_poll) {
+    struct ggml_threadpool * threadpool = state->threadpool;
+
+    if (allow_poll && ggml_graph_compute_poll_for_work(state)) {
+        ggml_graph_compute_thread_sync(state);
+        return state->pending;
+    }
+
+    ggml_mutex_lock_shared(&threadpool->mutex);
+    while (!ggml_graph_compute_thread_ready(state)) {
+        // No new work. Wait for the signal.
+        GGML_PRINT_DEBUG("thread #%d waiting for work (sleeping)\n", state->ith);
+        ggml_cond_wait(&threadpool->cond, &threadpool->mutex);
+    }
+    ggml_mutex_unlock_shared(&threadpool->mutex);
+
+    return state->pending;
+}
+#else
 static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state) {
     struct ggml_threadpool * threadpool = state->threadpool;
 
@@ -3436,6 +3534,7 @@ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state *
 
     return state->pending;
 }
+#endif
 
 static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
@@ -3446,9 +3545,15 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
         ggml_thread_apply_affinity(state->cpumask);
     }
 
+#ifdef _WIN32
+    bool was_active = false;
+#endif
     while (true) {
         // Check if we need to sleep
         while (threadpool->pause) {
+#ifdef _WIN32
+            was_active = false;
+#endif
             GGML_PRINT_DEBUG("thread #%d inside pause loop\n", state->ith);
             ggml_mutex_lock_shared(&threadpool->mutex);
             if (threadpool->pause) {
@@ -3464,11 +3569,22 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
         // Check if there is new work
         // The main thread is the only one that can dispatch new work
 
+#ifdef _WIN32
+        ggml_graph_compute_check_for_work(state, was_active);
+        if (state->pending) {
+            state->pending = false;
+            was_active = true;
+            ggml_graph_compute_thread(state);
+        } else {
+            was_active = false;
+        }
+#else
         ggml_graph_compute_check_for_work(state);
         if (state->pending) {
             state->pending = false;
             ggml_graph_compute_thread(state);
         }
+#endif
     }
 
     return (thread_ret_t) 0;
@@ -3644,8 +3760,26 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         n_threads = threadpool->n_threads;
     }
 
+#ifdef _WIN32
+    // Windows / hybrid-CPU: when n_threads == 1 and secondary workers are paused, run directly
+    // on the calling thread without waking and broadcasting to N-1 idle workers, while still
+    // applying the threadpool's configured priority and main-thread CPU affinity.
+    if (n_threads == 1 && threadpool->pause) {
+        ggml_thread_apply_priority(threadpool->prio);
+        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+        }
+        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
+        n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1;
+        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_release);
+    } else {
+        // Kick all threads to start the new graph
+        ggml_graph_compute_kickoff(threadpool, n_threads);
+    }
+#else
     // Kick all threads to start the new graph
     ggml_graph_compute_kickoff(threadpool, n_threads);
+#endif
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);

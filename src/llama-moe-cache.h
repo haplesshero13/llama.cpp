@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -19,6 +20,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    bool          early = false;     // independent mixer/shared-expert follows the lookup
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -74,14 +76,19 @@ public:
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
+    // true only for a device lookup with side-stream fills (LLAMA_CHONK_MOE_PREFETCH, default on when cache is active)
+    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
+
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
+    // when two passes are built, optional between_passes runs after the cached-hit pass and before the miss pass
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+            const std::function<void()> & between_passes = {}) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
@@ -104,6 +111,14 @@ public:
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
+
+    // One-shot, exclusive bulk prefill graph. The scheduler owns no staged weights.
+    bool begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible);
+    ggml_tensor * prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const;
+    bool prepare_prefill(ggml_cgraph * graph);
+    bool prestage_layer(size_t ordinal);
+    bool stage_layer(size_t ordinal);
+    bool end_prefill();
 
     // the largest ubatch that copies no host experts to a device, 0 if none
     uint32_t borrow_n_tokens() const;
