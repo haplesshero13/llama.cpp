@@ -2,6 +2,8 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -323,6 +325,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
+    // The indexer writes through the attention cell indices, even on the dense path.
+    GGML_ASSERT(cache && cache->get_n_kv() == inp->mctx->get_attn()->get_n_kv());
     const int64_t dim = hparams.indexer_head_size;
     const int64_t heads = hparams.indexer_n_head;
 
@@ -331,7 +335,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     k = ggml_reshape_3d(ctx0, k, dim, 1, n_tokens);
     ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn->get_k_idxs(), il));
 
-    if (cache->get_n_kv() <= hparams.indexer_top_k) {
+    const int64_t n_kv = cache->get_n_kv();
+    const int64_t n_top_k = std::min<int64_t>(n_kv, hparams.indexer_top_k);
+    if (n_top_k == n_kv) {
         return nullptr;
     }
 
@@ -347,7 +353,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
             mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
     cb(scores, "indexer_score", il);
-    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+    auto * indices = ggml_top_k(ctx0, scores, n_top_k);
     cb(indices, "indexer_top_k", il);
     return build_top_k_mask(mask, indices, il);
 }
